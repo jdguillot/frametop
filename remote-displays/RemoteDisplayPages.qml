@@ -616,6 +616,8 @@ Item {
                             // network, and Find to look for one.
                             RowLayout {
                                 id: route
+                                // A KVM's video comes from kvm-agent on the Frame: no dongle, no route.
+                                visible: !hostCard.kvm
                                 property string finding: ""
                                 readonly property bool hasDongle: hostCard.modelData.direct !== ""
                                 Controls.Label { text: route.hasDongle ? "Connection:" : "Connection: the network" }
