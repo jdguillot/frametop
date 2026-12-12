@@ -134,6 +134,9 @@ Usage (on the Frame host; Frametop Settings calls it too):
                                      a kvm-agent device (KVM) as a panel, shown by kvm-agent's ft-kvm
                                      (screens/remote.c): no pairing; its size and rate are the
                                      device's own. HOST is a name for the group, e.g. "KVM"
+  ft-layout remote kvm-picture ID quality=0..1 fps=1..60
+                                     a KVM display's picture, set on its device through kvm-agent
+                                     (a NanoKVM's bitrate tier and encoder rate; it reconnects)
   ft-layout remote set ID size=WxH|fps=F|bitrate=KBPS|label=TEXT|app=APP|metres=M|
                           mode=WxH@MHZ|own|scale=0.5..4|own|direct.size=WxH|direct.fps=F|
                           direct.bitrate=KBPS|network.size=WxH|network.fps=F|network.bitrate=KBPS|
@@ -1175,6 +1178,48 @@ def is_kvm_app(app):
     return isinstance(app, str) and app.startswith("kvm:")
 
 
+def kvm_options(device):
+    """kvm-agent's saved options for DEVICE (~/.config/kvm-agent/devices.toml), or {}."""
+    import tomllib
+    path = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"),
+                        "kvm-agent", "devices.toml")
+    try:
+        with open(path, "rb") as f:
+            data = tomllib.load(f)
+    except (OSError, ValueError):
+        return {}
+    return next((dict(d.get("options", {})) for d in data.get("device", []) if d.get("id") == device), {})
+
+
+def kvm_picture(d, settings):
+    """Sets a KVM display's picture options on its device with kvm-agent's kvmctl (next to
+    ft-kvm), then reconnects the device: the options apply as it connects."""
+    helper = kvm_helper()
+    kvmctl = os.path.join(os.path.dirname(helper), "kvmctl") if helper else ""
+    if not os.access(kvmctl, os.X_OK):
+        raise RuntimeError("no kvmctl next to ft-kvm: install kvm-agent")
+    opts = []
+    for kv in settings:
+        k, _, v = kv.partition("=")
+        try:
+            ok = (k == "quality" and 0.0 <= float(v) <= 1.0) or (k == "fps" and v.isdigit() and 1 <= int(v) <= 60)
+        except ValueError:
+            ok = False
+        if not ok:
+            raise RuntimeError(f"remote kvm-picture: {kv!r}: quality=0..1 fps=1..60")
+        opts.append(f"{k}={v}")
+    # The agent is on the systemd user bus (the desktop's session bus is Frametop's own).
+    bus = ["--bus", f"unix:path=/run/user/{os.getuid()}/bus"]
+    device = d["app"][4:]
+    for argv in (["set-option", device, *opts], ["disconnect", device], ["connect", device]):
+        r = subprocess.run([kvmctl, *bus, *argv], capture_output=True, text=True, timeout=15)
+        if r.returncode:
+            raise RuntimeError(f"kvmctl {argv[0]}: {(r.stderr or r.stdout).strip()}")
+        if argv[0] == "disconnect":
+            time.sleep(1)
+    log(f"{d['id']}: {' '.join(opts)}; its device reconnects")
+
+
 def kvm_helper():
     """kvm-agent's ft-kvm, where ft-screens looks for it (screens/remote.c), or None."""
     path = os.environ.get("FT_KVM") or os.path.expanduser("~/.local/lib/kvm-agent/ft-kvm")
@@ -1858,6 +1903,11 @@ def remote_command(args):
         except RuntimeError as e:
             log(f"saved; not applied now: {e}")
         return
+    if what == "kvm-picture" and len(args) >= 3:
+        _, _, d = find_display(load_layout(), args[1])
+        if not is_kvm_app(d.get("app")):
+            raise RuntimeError(f"remote kvm-picture: {args[1]} isn't a KVM display")
+        return kvm_picture(d, args[2:])
     if what == "remove" and len(args) == 2:
         layout = load_layout()
         n, host, d = find_display(layout, args[1])

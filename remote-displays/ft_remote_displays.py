@@ -278,6 +278,10 @@ class Backend(QObject):
                                  "kwin": str(d["app"]).startswith("kwin:"),
                                  "key": f"{d['app']}@{d['port']}" if d.get("port") else d["app"],
                                  "virtual": d["app"] == "monitor" or str(d["app"]).startswith("apple:virtual"),
+                                 # A KVM's picture as kvm-agent has it set (-1: the device's own).
+                                 **({"kvmQuality": float(o.get("quality", -1)), "kvmFps": int(o.get("fps", -1))}
+                                    if (o := ft_layout.kvm_options(str(d["app"])[4:]) if ft_layout.is_kvm_app(d["app"]) else None) is not None
+                                    else {"kvmQuality": -1.0, "kvmFps": -1}),
                                  # Its stream by the dongle and by the network (ft_routestream)
                                  **ft_routestream.model(d),
                                  "metres": ft_layout.remote_size(d)[0], "shown": not d.get("hidden"),
@@ -632,6 +636,13 @@ class Backend(QObject):
                 error = str(e)
             self.monitorsReady.emit(address, monitors, error)
         threading.Thread(target=work, daemon=True).start()
+
+    @Slot(str, float, int)
+    def setKvmPicture(self, display_id, quality, fps):
+        """A KVM display's picture: its device's bitrate tier and encoder rate (ft-layout remote
+        kvm-picture, through kvm-agent; the device reconnects)."""
+        self._run(f"Setting {display_id}'s picture", "remote", "kvm-picture", display_id,
+                  f"quality={quality:g}", f"fps={fps}")
 
     @Slot(str, str, str, int, int, int, int, int)
     def addDisplay(self, host, app, label, width, height, fps, bitrate, port):

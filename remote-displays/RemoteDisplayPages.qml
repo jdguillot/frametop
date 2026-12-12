@@ -899,7 +899,8 @@ Item {
                                         Controls.ToolButton {
                                             icon.name: disp.expanded ? "go-up" : "configure"
                                             display: Controls.AbstractButton.IconOnly
-                                            text: disp.expanded ? "Hide display settings" : "Stream & size settings"
+                                            text: disp.expanded ? "Hide display settings"
+                                                  : hostCard.kvm ? "Picture settings" : "Stream & size settings"
                                             Controls.ToolTip.text: text
                                             Controls.ToolTip.visible: hovered
                                             onClicked: disp.expanded = !disp.expanded
@@ -911,6 +912,44 @@ Item {
                                             Controls.ToolTip.text: text
                                             Controls.ToolTip.visible: hovered
                                             onClicked: backend.removeDisplay(disp.modelData.id)
+                                        }
+                                    }
+                                    // A KVM's picture: its device's encoder (kvm-agent), not a stream setting.
+                                    Kirigami.FormLayout {
+                                        Layout.fillWidth: true
+                                        visible: disp.expanded && hostCard.kvm
+                                        RowLayout {
+                                            Kirigami.FormData.label: "Picture:"
+                                            Controls.ComboBox {
+                                                id: kq
+                                                textRole: "text"
+                                                valueRole: "value"
+                                                model: [{ text: "Smooth motion (2 Mbps)", value: 0.3 },
+                                                        { text: "Balanced (3 Mbps)", value: 0.5 },
+                                                        { text: "Sharp (5 Mbps)", value: 1.0 },
+                                                        { text: "Low bandwidth (1 Mbps)", value: 0.0 }]
+                                                Component.onCompleted: currentIndex = Math.max(0, indexOfValue(disp.modelData.kvmQuality))
+                                            }
+                                            Controls.ComboBox {
+                                                id: kf
+                                                textRole: "text"
+                                                valueRole: "value"
+                                                model: [{ text: "60 fps", value: 60 }, { text: "30 fps", value: 30 }]
+                                                Component.onCompleted: currentIndex = Math.max(0, indexOfValue(disp.modelData.kvmFps))
+                                            }
+                                            Controls.Button {
+                                                text: "Apply"
+                                                enabled: kq.currentValue !== disp.modelData.kvmQuality || kf.currentValue !== disp.modelData.kvmFps
+                                                onClicked: backend.setKvmPicture(disp.modelData.id, kq.currentValue, kf.currentValue)
+                                            }
+                                        }
+                                        Controls.Label {
+                                            Layout.fillWidth: true
+                                            wrapMode: Text.WordWrap
+                                            opacity: 0.7
+                                            text: "Set on the KVM device itself. A sharper picture makes its keyframes bigger, "
+                                                  + "and a NanoKVM sends big frames slowly: a short pause every couple of "
+                                                  + "seconds. Applying reconnects the device."
                                         }
                                     }
                                     Kirigami.FormLayout {
