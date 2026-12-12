@@ -1,13 +1,20 @@
 // Remote screens: displays of other machines as panels of their own (docs/remote-displays.md).
 // Each is streamed by its own ft-stream process (stream/ft-stream.cpp, GPLv3, a separate
 // program so this one stays MIT) or ft-appless process (stream/ft-appless.cpp, MIT, for
-// apple:* macOS High Performance Screen Sharing displays), started here with one end of a
+// apple:* macOS High Performance Screen Sharing displays) or ft-kvm process (kvm-agent's, for
+// kvm:<device> KVM devices: below), started here with one end of a
 // SOCK_SEQPACKET socket pair as its fd 3 (child.h). ft-stream decodes into a ring of three RGBA buffers and hands their dmabufs
 // over once; then "frame I" says buffer I holds a new picture. It goes to the panel through
 // ft_vr_screen_present, like a KWin buffer, and the buffer shown before it goes back
 // ("release"). The panel's pointer input, the keys typed while it has the keyboard, and how
 // much of it you see ("attention") go the other way; the protocol is in ft-stream.cpp. A
 // room's panel also hears "leave" when the pointer has left it (pointer_on, below).
+//
+// A KVM device (app kvm:<device-id>) is shown by kvm-agent's ft-kvm, which speaks ft-stream's
+// words: its frames come from kvm-agent's PipeWire node for the device and its input goes to the
+// device over D-Bus. It lives in kvm-agent's install, not Frametop's: $FT_KVM, else
+// ~/.local/lib/kvm-agent/ft-kvm, looked up at each start (installing kvm-agent needs no restart
+// here). Its host is just a name ("kvm").
 //
 // Commands (on @ft_screens, from ft-layout):
 //   remote <N> start <client> <host> <app> <W>x<H> <fps> <kbit/s> <metres> [key=APP] [label]
@@ -234,6 +241,16 @@ static int readable(int fd, uint32_t mask, void *data) {
 // A panel of a Together room (the "peer" command): ft-peerpanel brings its pictures.
 static bool is_peer(const struct remote *r) { return !strncmp(r->app, "peer:", 5); }
 static bool is_apple(const struct remote *r) { return !strncmp(r->app, "apple:", 6); }
+static bool is_kvm(const struct remote *r) { return !strncmp(r->app, "kvm:", 4); }
+
+// kvm-agent's ft-kvm: $FT_KVM, else where kvm-agent's install.sh puts it. Empty: not installed.
+static void kvm_path(char *out, size_t size) {
+    const char *named = getenv("FT_KVM"), *home = getenv("HOME");
+    if (named && *named) snprintf(out, size, "%s", named);
+    else if (home && *home) snprintf(out, size, "%s/.local/lib/kvm-agent/ft-kvm", home);
+    else out[0] = 0;
+    if (*out && access(out, X_OK) != 0) out[0] = 0;
+}
 
 static void log_path(const struct remote *r, char *out, size_t size) {
     const char *runtime = getenv("XDG_RUNTIME_DIR");
@@ -245,7 +262,9 @@ static bool start_stream(struct remote *r) {
     r->quit_at = 0;
     r->started_ms = now_ms();
     snprintf(r->state, sizeof r->state, "lost");
-    char *exe = is_peer(r) ? g_peerpanel : is_apple(r) ? g_appless : g_stream, log[PATH_MAX];
+    char kvm[PATH_MAX];
+    if (is_kvm(r)) kvm_path(kvm, sizeof kvm);
+    char *exe = is_peer(r) ? g_peerpanel : is_apple(r) ? g_appless : is_kvm(r) ? kvm : g_stream, log[PATH_MAX];
     if (!*exe) return false;
     log_path(r, log, sizeof log);
     char size[32], fps[16], bitrate[16];
@@ -274,7 +293,7 @@ static bool start_stream(struct remote *r) {
     for (int k = 0; k < n && at < (int)sizeof msg - 20; ++k) at += snprintf(msg + at, sizeof msg - at, " %llx", (unsigned long long)mods[k]);
     send(r->fd, msg, (size_t)at, MSG_NOSIGNAL | MSG_DONTWAIT);
     wlr_log(WLR_INFO, "remote %d: started %s (pid %d) for %s on %s, %s at %d fps (log %s)", r->index + 1,
-            is_peer(r) ? "ft-peerpanel" : is_apple(r) ? "ft-appless" : "ft-stream",
+            is_peer(r) ? "ft-peerpanel" : is_apple(r) ? "ft-appless" : is_kvm(r) ? "ft-kvm" : "ft-stream",
             r->pid, r->app, *r->host ? r->host : "the room", size, r->fps, log);
     return true;
 }
@@ -613,6 +632,7 @@ bool ft_remote_command(const char *cmd, char *reply, int size) {
         return snprintf(reply, size, "error client, host or app has other characters"), true;
     }
     const bool apple = !strncmp(c.app, "apple:", 6);
+    const bool kvm = !strncmp(c.app, "kvm:", 4);
     const bool rate = peer || (c.fps >= 1 && c.fps <= 240 && c.bitrate >= 0 && c.bitrate <= 500000);   // a room's panel has its sender's
     if (c.width < 64 || c.height < 64 || c.width > 8192 || c.height > 8192 || !rate || !(c.metres >= 0.15 && c.metres <= 20))
         return snprintf(reply, size, "error size, fps, bitrate or width out of range"), true;
@@ -648,7 +668,12 @@ bool ft_remote_command(const char *cmd, char *reply, int size) {
     r->width = c.width, r->height = c.height, r->fps = c.fps, r->bitrate = c.bitrate, r->metres = c.metres;
     if (peer && !*g_peerpanel) return snprintf(reply, size, "error no ft-peerpanel (together/build, or $FT_PEERPANEL)"), true;
     if (apple && !*g_appless) return snprintf(reply, size, "error no ft-appless next to ft-screens (or $FT_APPLESS)"), true;
-    if (!peer && !apple && !*g_stream) return snprintf(reply, size, "error no ft-stream next to ft-screens (or $FT_STREAM)"), true;
+    if (kvm) {
+        char exe[PATH_MAX];
+        kvm_path(exe, sizeof exe);
+        if (!*exe) return snprintf(reply, size, "error no ft-kvm: install kvm-agent (or set $FT_KVM)"), true;
+    }
+    if (!peer && !apple && !kvm && !*g_stream) return snprintf(reply, size, "error no ft-stream next to ft-screens (or $FT_STREAM)"), true;
     char log[PATH_MAX];
     log_path(r, log, sizeof log);
     const int f = open(log, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600);  // a fresh log

@@ -529,7 +529,9 @@ Item {
                         // Sunshine keeps no token: adding displays signs in first, every time.
                         readonly property bool sunshine: modelData.kind === "sunshine"
                         readonly property bool apple: modelData.kind === "apple"
-                        readonly property bool vibepollo: !sunshine && !apple
+                        // A kvm-agent device group (ft-kvm): nothing to sign in to or pair.
+                        readonly property bool kvm: modelData.kind === "kvm"
+                        readonly property bool vibepollo: !sunshine && !apple && !kvm
                         readonly property string kind: modelData.kind
                         // Its Vibepollo can turn off and set its own monitors (Frametop's build).
                         readonly property bool canOwnMonitors: vibepollo && modelData.hasToken && kind !== "pin"
@@ -566,7 +568,7 @@ Item {
                                     Controls.ToolTip.visible: hovered
                                 }
                                 Controls.Button {
-                                    visible: hostCard.modelData.hasToken || hostCard.sunshine
+                                    visible: (hostCard.modelData.hasToken || hostCard.sunshine) && !hostCard.kvm
                                     text: "Add displays"
                                     icon.name: "list-add"
                                     onClicked: hostCard.sunshine && !hostCard.modelData.hasToken
@@ -590,7 +592,7 @@ Item {
                                     onClicked: hostDialog.openFor(hostCard.modelData)
                                 }
                                 Controls.ToolButton {
-                                    visible: hostCard.modelData.hasToken && !hostCard.sunshine && hostCard.modelData.kind !== "pin"
+                                    visible: hostCard.modelData.hasToken && !hostCard.sunshine && hostCard.modelData.kind !== "pin" && !hostCard.kvm
                                     icon.name: "unlock"
                                     display: Controls.AbstractButton.IconOnly
                                     text: "Sign in again"
@@ -913,7 +915,7 @@ Item {
                                     }
                                     Kirigami.FormLayout {
                                         Layout.fillWidth: true
-                                        visible: disp.expanded
+                                        visible: disp.expanded && !hostCard.kvm  // a KVM streams at its own size and rate
                                         // Its stream by the host's dongle (a direct link), which is the
                                         // display's own settings; a host without one has only the network.
                                         RowLayout {

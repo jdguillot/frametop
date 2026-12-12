@@ -285,7 +285,7 @@ class Backend(QObject):
             address = h.get("address", "")
             kind = h.get("kind", "vibepollo")
             # A host paired by PIN needs no sign-in: it's always ready for another display.
-            has_token = (True if kind == "pin" else address in self._logins if kind == "sunshine"
+            has_token = (True if kind in ("pin", "kvm") else address in self._logins if kind == "sunshine"
                          else os.path.exists(ft_hostapi.apple_path(address)) if kind == "apple"
                          else os.path.exists(ft_hostapi.token_path(address)))
             out.append({"name": h.get("name", ""), "address": address, "kind": kind,

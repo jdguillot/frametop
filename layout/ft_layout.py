@@ -130,6 +130,10 @@ Usage (on the Frame host; Frametop Settings calls it too):
                                      apple:virtual, apple:virtual@1, apple:virtual@2 or
                                      apple:physical is a Mac's built-in Screen Sharing, with --login
                                      its macOS login) -> its id
+  ft-layout remote add HOST kvm kvm:DEVICE [--label TEXT]
+                                     a kvm-agent device (KVM) as a panel, shown by kvm-agent's ft-kvm
+                                     (screens/remote.c): no pairing; its size and rate are the
+                                     device's own. HOST is a name for the group, e.g. "KVM"
   ft-layout remote set ID size=WxH|fps=F|bitrate=KBPS|label=TEXT|app=APP|metres=M|
                           mode=WxH@MHZ|own|scale=0.5..4|own|direct.size=WxH|direct.fps=F|
                           direct.bitrate=KBPS|network.size=WxH|network.fps=F|network.bitrate=KBPS|
@@ -1166,6 +1170,17 @@ def is_apple_app(app):
     return isinstance(app, str) and app.startswith("apple:")
 
 
+def is_kvm_app(app):
+    """A kvm-agent device (kvm:DEVICE), shown by kvm-agent's ft-kvm instead of ft-stream."""
+    return isinstance(app, str) and app.startswith("kvm:")
+
+
+def kvm_helper():
+    """kvm-agent's ft-kvm, where ft-screens looks for it (screens/remote.c), or None."""
+    path = os.environ.get("FT_KVM") or os.path.expanduser("~/.local/lib/kvm-agent/ft-kvm")
+    return path if os.access(path, os.X_OK) else None
+
+
 def app_ok(app):
     """A display's app as ft-screens takes it: '@' only in a Mac's (apple:virtual@2)."""
     return bool(re.fullmatch(r"[A-Za-z0-9{}._:@-]+" if is_apple_app(app) else r"[A-Za-z0-9{}._:-]+", app))
@@ -1239,6 +1254,8 @@ def host_answers(host, timeout=1.5):
     """Whether a host answers, at its address or its Steam Link dongle's (as its route allows):
     Vibepollo on its Web UI port, Sunshine instances on any of their displays' ports, a host
     paired by PIN on its GameStream port, or macOS Screen Sharing on port 5900."""
+    if host.get("kind") == "kvm":  # local: ft-kvm reports the agent's state itself
+        return kvm_helper() is not None
     route = host.get("route", "auto")
     addresses = ([] if route == "dongle" else [host.get("address")]) + \
         ([] if route == "network" else list(host.get("direct", [])))
@@ -1462,6 +1479,36 @@ def remote_add_save(layout, host_name, address, port, d, kind=None):
     save_layout(layout)
 
 
+def remote_add_kvm(host_name, address, app, opts):
+    """remote add for a kvm-agent device: no pairing (kvm-agent holds the device and its
+    password); the panel starts at once, sized for a 1080p device."""
+    if not re.fullmatch(r"kvm:[a-z0-9-]+", app):
+        raise RuntimeError("remote add: a KVM's app is kvm:DEVICE (kvm-agent's device id: a-z 0-9 -)")
+    if kvm_helper() is None:
+        raise RuntimeError("remote add: no ft-kvm: install kvm-agent (or set $FT_KVM)")
+    layout = load_layout()
+    known = next((h for h in layout.get("hosts", []) if h.get("name") == host_name), None)
+    if known and known.get("kind") != "kvm":
+        raise RuntimeError(f"remote add: {host_name} isn't a KVM group; pick another name")
+    displays = remote_displays(layout)
+    if len(displays) >= REMOTE_MAX:
+        raise RuntimeError(f"at most {REMOTE_MAX} remote displays")
+    device = app[4:]
+    label = opts.get("--label") or device
+    ids = {d["id"] for _, _, d in displays}
+    display_id = base = slug(f"kvm-{device}")
+    for k in range(2, 100):
+        if display_id not in ids:
+            break
+        display_id = f"{base}-{k}"
+    size = [1920, 1080]  # the device's own size wins (ft-kvm); this only sizes the panel at first
+    remote_add_save(layout, host_name, address, 0, {
+        "id": display_id, "client": display_id, "app": app, "label": label, "size": size, "fps": 60,
+        "bitrate": 0, "metres": round(max(1.0, size[0] / REMOTE_PIXELS_PER_METRE), 3)}, kind="kvm")
+    print(display_id)
+    start_remotes_now(layout, {display_id})
+
+
 def remote_command(args):
     """ft-layout remote list|monitors|auth|add|set|host|connect|disconnect|remove (see the usage)."""
     what = args[0] if args else ""
@@ -1631,6 +1678,8 @@ def remote_command(args):
             raise RuntimeError("remote add: the address or app has other characters")
         if pin and is_apple_app(app):
             raise RuntimeError("remote add: --pin is for a Moonlight host; a Mac signs in with --login")
+        if is_kvm_app(app):
+            return remote_add_kvm(host_name, address, app, opts)
         known = next((h for h in load_layout().get("hosts", []) if h.get("name") == host_name), None)
         if known and (known.get("kind") == "apple") != is_apple_app(app):
             raise RuntimeError(f"remote add: {host_name} is {'a Mac' if known.get('kind') == 'apple' else 'a Moonlight host'}; "
@@ -1822,6 +1871,9 @@ def remote_command(args):
             profile.get("remote", {}).pop(d["id"], None)
         save_layout(layout)
         sync_monitors([host])  # its monitor goes off while the host's other panels stream
+        if is_kvm_app(d.get("app")):
+            log(f"removed {d['id']}")  # nothing paired: kvm-agent keeps the device
+            return
         if is_apple_app(d.get("app")):
             # A Mac keeps no pairing; its login stays for its other displays, until Frametop
             # Settings forgets the host (ft_hostsignin.forget).
