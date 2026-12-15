@@ -17,6 +17,21 @@ Item {
 
     function page(name) { return name === "remote-displays" ? hostsPage : null }
 
+    // A KVM's power hardware, as the page offers it: the "power" option's capability lists.
+    readonly property var macPattern: /^([0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}$/
+    function kvmPowerChoices(adapter) {
+        const c = [{ text: "None (Wake-on-LAN only)", value: "wol" },
+                   { text: adapter === "nanokvm" ? "ATX power board" : "ATX extension",
+                     value: "atx-short,atx-long,atx-reset,wol" }]
+        if (adapter !== "nanokvm") c.push({ text: "DC power extension", value: "dc,wol" })  // NanoKVM has none
+        return c
+    }
+    function kvmPowerChoice(caps) {
+        if (caps.includes("dc")) return "dc,wol"
+        if (caps.includes("atx-short")) return "atx-short,atx-long,atx-reset,wol"
+        return "wol"
+    }
+
     Connections {
         target: backend
         function onMessage(text, isError) {
@@ -468,6 +483,130 @@ Item {
         ]
     }
 
+    // A KVM device (kvm-agent): its type, address and password, and what power hardware is wired
+    // to it. kvm-agent keeps the device and the password; the page keeps neither.
+    Kirigami.PromptDialog {
+        id: kvmDialog
+        objectName: "kvmDialog"
+        title: "Add a KVM"
+        standardButtons: Kirigami.Dialog.NoButton
+        readonly property bool ok: kvmName.text.trim() !== "" && kvmAddress.text.trim() !== ""
+                                   && (kvmMacNew.text === "" || kvmMacNew.acceptableInput)
+        function openNew() {
+            kvmType.currentIndex = 0
+            kvmName.text = ""; kvmAddress.text = ""; kvmUsername.text = ""; kvmPassword.text = ""; kvmMacNew.text = ""
+            kvmPowerNew.currentIndex = 0
+            open()
+            kvmName.forceActiveFocus()
+        }
+        function accept() {
+            if (!ok) return
+            backend.addKvm(kvmType.currentValue, kvmName.text, kvmAddress.text,
+                           kvmUsername.visible ? kvmUsername.text : "", kvmPassword.text,
+                           kvmPowerNew.currentValue, kvmMacNew.text)
+            kvmPassword.text = ""
+            close()
+        }
+        ColumnLayout {
+            Controls.Label {
+                Layout.fillWidth: true
+                Layout.maximumWidth: Kirigami.Units.gridUnit * 24
+                wrapMode: Text.Wrap
+                text: "A JetKVM or NanoKVM on your network, shown here as a screen of its own. Nothing is "
+                      + "installed on the computer it's plugged into."
+            }
+            Kirigami.FormLayout {
+                Controls.ComboBox {
+                    id: kvmType
+                    objectName: "kvmType"
+                    Layout.preferredWidth: Kirigami.Units.gridUnit * 16
+                    Kirigami.FormData.label: "Type:"
+                    textRole: "text"
+                    valueRole: "value"
+                    model: [{ text: "JetKVM", value: "jetkvm" }, { text: "NanoKVM", value: "nanokvm" }]
+                    onActivated: kvmPowerNew.currentIndex = 0
+                }
+                Controls.TextField {
+                    id: kvmName
+                    objectName: "kvmName"
+                    Layout.preferredWidth: Kirigami.Units.gridUnit * 16
+                    Kirigami.FormData.label: "Name:"
+                    placeholderText: "Office PC"
+                }
+                Controls.TextField {
+                    id: kvmAddress
+                    objectName: "kvmAddress"
+                    Layout.preferredWidth: Kirigami.Units.gridUnit * 16
+                    Kirigami.FormData.label: "Address:"
+                    placeholderText: "192.168.1.50"
+                }
+                Controls.TextField {
+                    // A NanoKVM signs in with a user name too; a JetKVM has only a password.
+                    id: kvmUsername
+                    objectName: "kvmUsername"
+                    Layout.preferredWidth: Kirigami.Units.gridUnit * 16
+                    visible: kvmType.currentValue === "nanokvm"
+                    Kirigami.FormData.label: "Username:"
+                    placeholderText: "admin"
+                }
+                Kirigami.PasswordField {
+                    id: kvmPassword
+                    objectName: "kvmPassword"
+                    Layout.preferredWidth: Kirigami.Units.gridUnit * 16
+                    Kirigami.FormData.label: "Password:"
+                    placeholderText: "The KVM's own password, if it has one"
+                    onAccepted: kvmDialog.accept()
+                }
+                Controls.ComboBox {
+                    id: kvmPowerNew
+                    objectName: "kvmPowerNew"
+                    Layout.preferredWidth: Kirigami.Units.gridUnit * 16
+                    Kirigami.FormData.label: "Power control:"
+                    textRole: "text"
+                    valueRole: "value"
+                    model: root.kvmPowerChoices(kvmType.currentValue)
+                }
+                Controls.TextField {
+                    id: kvmMacNew
+                    objectName: "kvmMacNew"
+                    Layout.preferredWidth: Kirigami.Units.gridUnit * 16
+                    Kirigami.FormData.label: "Wake-on-LAN MAC:"
+                    placeholderText: "Optional: aa:bb:cc:dd:ee:ff"
+                    validator: RegularExpressionValidator { regularExpression: root.macPattern }
+                }
+            }
+        }
+        customFooterActions: [
+            Kirigami.Action { text: "Add"; icon.name: "list-add"; enabled: kvmDialog.ok; onTriggered: kvmDialog.accept() },
+            Kirigami.Action { text: "Cancel"; icon.name: "dialog-cancel"; onTriggered: kvmDialog.close() }
+        ]
+    }
+
+    // A KVM power action that cuts the computer off (held power button, reset, DC off): asked first.
+    Kirigami.PromptDialog {
+        id: kvmPowerConfirm
+        objectName: "kvmPowerConfirm"
+        title: what + " " + label + "?"
+        subtitle: "The computer stops at once: anything unsaved on it is lost."
+        standardButtons: Kirigami.Dialog.NoButton
+        property string displayId: ""
+        property string label: ""
+        property string action: ""
+        property string what: ""
+        function ask(id, displayLabel, act, words) {
+            displayId = id; label = displayLabel; action = act; what = words
+            open()
+        }
+        customFooterActions: [
+            Kirigami.Action {
+                text: kvmPowerConfirm.what
+                icon.name: "system-shutdown"
+                onTriggered: { backend.kvmPower(kvmPowerConfirm.displayId, kvmPowerConfirm.action, kvmPowerConfirm.label); kvmPowerConfirm.close() }
+            },
+            Kirigami.Action { text: "Cancel"; icon.name: "dialog-cancel"; onTriggered: kvmPowerConfirm.close() }
+        ]
+    }
+
     // ---------------------------------------------------------------- hosts and their displays
     Component {
         id: hostsPage
@@ -487,6 +626,13 @@ Item {
                     text: "Add computer"
                     icon.name: "list-add"
                     onTriggered: hostDialog.openNew()
+                },
+                Kirigami.Action {
+                    // A KVM device (kvm-agent's ft-kvm): only when kvm-agent is installed.
+                    text: "Add KVM"
+                    icon.name: "network-server"
+                    visible: backend.kvmAvailable
+                    onTriggered: kvmDialog.openNew()
                 }
             ]
             header: Kirigami.InlineMessage {
@@ -924,16 +1070,25 @@ Item {
                                             Kirigami.FormData.label: "Picture:"
                                             Controls.ComboBox {
                                                 id: kq
+                                                objectName: "kvmQuality"
+                                                Layout.preferredWidth: Kirigami.Units.gridUnit * 12
                                                 textRole: "text"
                                                 valueRole: "value"
-                                                model: [{ text: "Smooth motion (2 Mbps)", value: 0.3 },
-                                                        { text: "Balanced (3 Mbps)", value: 0.5 },
-                                                        { text: "Sharp (5 Mbps)", value: 1.0 },
-                                                        { text: "Low bandwidth (1 Mbps)", value: 0.0 }]
+                                                // A NanoKVM's bitrate tiers; a JetKVM's quality factor.
+                                                model: disp.modelData.kvmAdapter === "nanokvm"
+                                                       ? [{ text: "Smooth motion (2 Mbps)", value: 0.3 },
+                                                          { text: "Balanced (3 Mbps)", value: 0.5 },
+                                                          { text: "Sharp (5 Mbps)", value: 1.0 },
+                                                          { text: "Low bandwidth (1 Mbps)", value: 0.0 }]
+                                                       : [{ text: "High quality", value: 1.0 },
+                                                          { text: "Medium", value: 0.5 },
+                                                          { text: "Low bandwidth", value: 0.1 }]
                                                 Component.onCompleted: currentIndex = Math.max(0, indexOfValue(disp.modelData.kvmQuality))
                                             }
                                             Controls.ComboBox {
                                                 id: kf
+                                                visible: disp.modelData.kvmAdapter === "nanokvm"  // a JetKVM runs at the source's rate
+                                                Layout.preferredWidth: Kirigami.Units.gridUnit * 6
                                                 textRole: "text"
                                                 valueRole: "value"
                                                 model: [{ text: "60 fps", value: 60 }, { text: "30 fps", value: 30 }]
@@ -941,17 +1096,161 @@ Item {
                                             }
                                             Controls.Button {
                                                 text: "Apply"
-                                                enabled: kq.currentValue !== disp.modelData.kvmQuality || kf.currentValue !== disp.modelData.kvmFps
-                                                onClicked: backend.setKvmPicture(disp.modelData.id, kq.currentValue, kf.currentValue)
+                                                enabled: kq.currentValue !== disp.modelData.kvmQuality
+                                                         || (kf.visible && kf.currentValue !== disp.modelData.kvmFps)
+                                                onClicked: backend.setKvmPicture(disp.modelData.id, kq.currentValue, kf.visible ? kf.currentValue : 0)
                                             }
                                         }
                                         Controls.Label {
                                             Layout.fillWidth: true
+                                            Layout.maximumWidth: Kirigami.Units.gridUnit * 28
                                             wrapMode: Text.WordWrap
                                             opacity: 0.7
-                                            text: "Set on the KVM device itself. A sharper picture makes its keyframes bigger, "
-                                                  + "and a NanoKVM sends big frames slowly: a short pause every couple of "
-                                                  + "seconds. Applying reconnects the device."
+                                            text: disp.modelData.kvmAdapter === "nanokvm"
+                                                  ? "Set on the KVM device itself. A sharper picture makes its keyframes bigger, "
+                                                    + "and a NanoKVM sends big frames slowly: a short pause every couple of "
+                                                    + "seconds. Applying reconnects the device."
+                                                  : "Set on the KVM device itself. Applying reconnects the device."
+                                        }
+                                    }
+                                    // A KVM's power: the buttons for what's wired to it, and what is.
+                                    Kirigami.FormLayout {
+                                        id: kvmPowerForm
+                                        objectName: "kvmPower-" + disp.modelData.id
+                                        Layout.fillWidth: true
+                                        visible: disp.expanded && hostCard.kvm
+                                        readonly property var caps: disp.modelData.kvmPower || []
+                                        readonly property bool live: disp.modelData.connected
+                                        function act(action, label, confirm) {
+                                            if (confirm) kvmPowerConfirm.ask(disp.modelData.id, disp.modelData.label, action, label)
+                                            else backend.kvmPower(disp.modelData.id, action, disp.modelData.label)
+                                        }
+                                        Flow {
+                                            Kirigami.FormData.label: "Power:"
+                                            Layout.fillWidth: true
+                                            Layout.preferredWidth: Kirigami.Units.gridUnit * 30
+                                            spacing: Kirigami.Units.smallSpacing
+                                            Controls.Button {
+                                                objectName: "kvmPowerShort"
+                                                visible: kvmPowerForm.caps.includes("atx-short")
+                                                enabled: kvmPowerForm.live
+                                                text: "Power button"
+                                                icon.name: "system-shutdown"
+                                                Controls.ToolTip.text: "Press the computer's power button (turns it on, or asks it to shut down)"
+                                                Controls.ToolTip.visible: hovered
+                                                onClicked: kvmPowerForm.act("atx-short", text, false)
+                                            }
+                                            Controls.Button {
+                                                objectName: "kvmPowerLong"
+                                                visible: kvmPowerForm.caps.includes("atx-long")
+                                                enabled: kvmPowerForm.live
+                                                text: "Force off"
+                                                icon.name: "process-stop"
+                                                Controls.ToolTip.text: "Hold the power button: the computer turns off at once"
+                                                Controls.ToolTip.visible: hovered
+                                                onClicked: kvmPowerForm.act("atx-long", text, true)
+                                            }
+                                            Controls.Button {
+                                                objectName: "kvmPowerReset"
+                                                visible: kvmPowerForm.caps.includes("atx-reset")
+                                                enabled: kvmPowerForm.live
+                                                text: "Reset"
+                                                icon.name: "view-refresh"
+                                                onClicked: kvmPowerForm.act("atx-reset", text, true)
+                                            }
+                                            Controls.Button {
+                                                objectName: "kvmPowerOn"
+                                                visible: kvmPowerForm.caps.includes("dc")
+                                                enabled: kvmPowerForm.live
+                                                text: "Power on"
+                                                icon.name: "system-run"
+                                                onClicked: kvmPowerForm.act("dc-on", text, false)
+                                            }
+                                            Controls.Button {
+                                                objectName: "kvmPowerOff"
+                                                visible: kvmPowerForm.caps.includes("dc")
+                                                enabled: kvmPowerForm.live
+                                                text: "Power off"
+                                                icon.name: "system-shutdown"
+                                                onClicked: kvmPowerForm.act("dc-off", text, true)
+                                            }
+                                            Controls.Button {
+                                                objectName: "kvmPowerWol"
+                                                visible: kvmPowerForm.caps.includes("wol")
+                                                enabled: kvmPowerForm.live && disp.modelData.kvmMac !== ""
+                                                text: "Wake"
+                                                icon.name: "network-wired"
+                                                Controls.ToolTip.text: disp.modelData.kvmMac !== ""
+                                                                       ? "Send Wake-on-LAN to " + disp.modelData.kvmMac + " from the KVM"
+                                                                       : "Set the computer's MAC address below to wake it over the network"
+                                                Controls.ToolTip.visible: hovered
+                                                onClicked: kvmPowerForm.act("wol", text, false)
+                                            }
+                                        }
+                                        Controls.Label {
+                                            visible: !kvmPowerForm.live
+                                            Layout.fillWidth: true
+                                            wrapMode: Text.WordWrap
+                                            opacity: 0.7
+                                            text: "Connect the display to use its power controls."
+                                        }
+                                        RowLayout {
+                                            Kirigami.FormData.label: "Power control:"
+                                            Controls.ComboBox {
+                                                id: kpw
+                                                objectName: "kvmPowerHardware"
+                                                Layout.preferredWidth: Kirigami.Units.gridUnit * 13
+                                                textRole: "text"
+                                                valueRole: "value"
+                                                model: root.kvmPowerChoices(disp.modelData.kvmAdapter)
+                                                Component.onCompleted: currentIndex = Math.max(0, indexOfValue(root.kvmPowerChoice(kvmPowerForm.caps)))
+                                            }
+                                            Controls.TextField {
+                                                id: kmac
+                                                objectName: "kvmMac"
+                                                placeholderText: "MAC for Wake-on-LAN"
+                                                text: disp.modelData.kvmMac
+                                                validator: RegularExpressionValidator { regularExpression: root.macPattern }
+                                            }
+                                            Controls.Button {
+                                                text: "Apply"
+                                                enabled: (kpw.currentValue !== root.kvmPowerChoice(kvmPowerForm.caps)
+                                                          || kmac.text.toLowerCase() !== disp.modelData.kvmMac)
+                                                         && (kmac.text === "" || kmac.acceptableInput)
+                                                onClicked: backend.setKvmPowerControl(disp.modelData.id, kpw.currentValue, kmac.text)
+                                            }
+                                        }
+                                        // Its sign-in, kept by kvm-agent: the page shows the user name, never the password.
+                                        RowLayout {
+                                            objectName: "kvmLogin-" + disp.modelData.id
+                                            Kirigami.FormData.label: "Sign-in:"
+                                            readonly property bool nano: disp.modelData.kvmAdapter === "nanokvm"
+                                            Controls.TextField {
+                                                id: kuser
+                                                objectName: "kvmLoginUser"
+                                                visible: parent.nano
+                                                Layout.preferredWidth: Kirigami.Units.gridUnit * 8
+                                                placeholderText: "admin"
+                                                text: disp.modelData.kvmUsername
+                                            }
+                                            Kirigami.PasswordField {
+                                                id: kpass
+                                                objectName: "kvmLoginPassword"
+                                                Layout.preferredWidth: Kirigami.Units.gridUnit * 10
+                                                placeholderText: "New password"
+                                                onAccepted: if (kloginSave.enabled) kloginSave.clicked()
+                                            }
+                                            Controls.Button {
+                                                id: kloginSave
+                                                objectName: "kvmLoginSave"
+                                                text: "Save"
+                                                enabled: kpass.text !== "" || (parent.nano && kuser.text.trim() !== disp.modelData.kvmUsername)
+                                                onClicked: {
+                                                    backend.setKvmLogin(disp.modelData.id, kuser.text, kpass.text,
+                                                                        parent.nano && kuser.text.trim() !== disp.modelData.kvmUsername)
+                                                    kpass.text = ""
+                                                }
+                                            }
                                         }
                                     }
                                     Kirigami.FormLayout {

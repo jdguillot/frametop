@@ -113,6 +113,26 @@ def parse_avahi(text):
     return sorted(out, key=lambda h: h["name"].lower())
 
 
+# What a KVM power action does, in the page's words (and the busy line's).
+KVM_POWER_WORDS = {"atx-short": "power button pressed", "atx-long": "power button held (forced off)",
+                   "atx-reset": "reset", "dc-on": "power on", "dc-off": "power off", "wol": "Wake-on-LAN sent"}
+
+
+def kvm_model(app):
+    """A display's KVM fields for the page: its device's adapter, picture (-1: the device's own),
+    power controls and Wake-on-LAN MAC, as kvm-agent keeps them (devices.toml)."""
+    if not ft_layout.is_kvm_app(app):
+        return {"kvmAdapter": "", "kvmQuality": -1.0, "kvmFps": -1, "kvmPower": [], "kvmMac": "", "kvmUsername": ""}
+    device = str(app)[4:]
+    rec = ft_layout.kvm_device(device)
+    o = dict(rec.get("options", {}))
+    return {"kvmAdapter": rec.get("adapter", ""), "kvmQuality": float(o.get("quality", -1)),
+            "kvmFps": int(o.get("fps", -1)), "kvmPower": ft_layout.kvm_power_caps(device),
+            "kvmMac": str(o.get("mac", "")),
+            # A NanoKVM's login name ("": its default, admin); never its password.
+            "kvmUsername": str(o.get("username", ""))}
+
+
 class Backend(QObject):
     changed = Signal()
     busyChanged = Signal()
@@ -278,10 +298,8 @@ class Backend(QObject):
                                  "kwin": str(d["app"]).startswith("kwin:"),
                                  "key": f"{d['app']}@{d['port']}" if d.get("port") else d["app"],
                                  "virtual": d["app"] == "monitor" or str(d["app"]).startswith("apple:virtual"),
-                                 # A KVM's picture as kvm-agent has it set (-1: the device's own).
-                                 **({"kvmQuality": float(o.get("quality", -1)), "kvmFps": int(o.get("fps", -1))}
-                                    if (o := ft_layout.kvm_options(str(d["app"])[4:]) if ft_layout.is_kvm_app(d["app"]) else None) is not None
-                                    else {"kvmQuality": -1.0, "kvmFps": -1}),
+                                 # A KVM's device as kvm-agent has it (kvm_model).
+                                 **kvm_model(d["app"]),
                                  # Its stream by the dongle and by the network (ft_routestream)
                                  **ft_routestream.model(d),
                                  "metres": ft_layout.remote_size(d)[0], "shown": not d.get("hidden"),
@@ -637,12 +655,52 @@ class Backend(QObject):
             self.monitorsReady.emit(address, monitors, error)
         threading.Thread(target=work, daemon=True).start()
 
+    @Slot(str, str, str, str, str, str, str)
+    def addKvm(self, adapter, name, address, username, password, power, mac):
+        """A KVM device: kvm-agent keeps it (and its password, sent on stdin only) and it shows as
+        a panel in the KVM group (ft-layout remote kvm-add). USERNAME is a NanoKVM's ("": admin)."""
+        name = " ".join(name.split())
+        args = ["remote", "kvm-add", adapter, name, address.strip(), f"power={power}", f"mac={mac.strip()}"]
+        if username.strip() and adapter == "nanokvm":
+            args.append(f"username={username.strip()}")
+        if password:
+            args.append("--password-stdin")
+        self._run(f"Adding {name}", *args, stdin=password + "\n" if password else None)
+
+    @Slot(str, str, str)
+    def kvmPower(self, display_id, action, label):
+        """A power action on a KVM's computer through its device (ft-layout remote kvm-power)."""
+        self._run(f"{label}: {KVM_POWER_WORDS.get(action, action)}", "remote", "kvm-power", display_id, action)
+
+    @Slot(str, str, str, bool)
+    def setKvmLogin(self, display_id, username, password, with_username):
+        """A KVM's sign-in: a NanoKVM's user name (with_username; "" is admin) and, if given, a
+        new password (stdin only). kvm-agent keeps both; the device connects with them."""
+        args = ["remote", "kvm-login", display_id]
+        if with_username:
+            args.append(f"username={username.strip()}")
+        if password:
+            args.append("--password-stdin")
+        self._run(f"Saving {display_id}'s sign-in", *args, stdin=password + "\n" if password else None)
+
+    @Slot(str, str, str)
+    def setKvmPowerControl(self, display_id, power, mac):
+        """Which power hardware is wired to a KVM, and its computer's MAC for Wake-on-LAN."""
+        self._run(f"Setting {display_id}'s power control", "remote", "kvm-set", display_id,
+                  f"power={power}", f"mac={mac.strip()}")
+
     @Slot(str, float, int)
     def setKvmPicture(self, display_id, quality, fps):
-        """A KVM display's picture: its device's bitrate tier and encoder rate (ft-layout remote
-        kvm-picture, through kvm-agent; the device reconnects)."""
-        self._run(f"Setting {display_id}'s picture", "remote", "kvm-picture", display_id,
-                  f"quality={quality:g}", f"fps={fps}")
+        """A KVM display's picture: its device's quality (a NanoKVM's bitrate tier, a JetKVM's
+        quality factor) and, for a NanoKVM (fps > 0), its encoder rate (ft-layout remote kvm-set,
+        through kvm-agent; a connected device reconnects)."""
+        self._run(f"Setting {display_id}'s picture", "remote", "kvm-set", display_id,
+                  f"quality={quality:g}", *([f"fps={fps}"] if fps > 0 else []))
+
+    @Property(bool, constant=True)
+    def kvmAvailable(self):
+        """kvm-agent is installed (its ft-kvm, where ft-screens looks): KVMs can be added."""
+        return ft_layout.kvm_helper() is not None
 
     @Slot(str, str, str, int, int, int, int, int)
     def addDisplay(self, host, app, label, width, height, fps, bitrate, port):

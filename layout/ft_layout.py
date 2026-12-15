@@ -134,9 +134,24 @@ Usage (on the Frame host; Frametop Settings calls it too):
                                      a kvm-agent device (KVM) as a panel, shown by kvm-agent's ft-kvm
                                      (screens/remote.c): no pairing; its size and rate are the
                                      device's own. HOST is a name for the group, e.g. "KVM"
-  ft-layout remote kvm-picture ID quality=0..1 fps=1..60
-                                     a KVM display's picture, set on its device through kvm-agent
-                                     (a NanoKVM's bitrate tier and encoder rate; it reconnects)
+  ft-layout remote kvm-add jetkvm|nanokvm NAME ADDRESS [power=CAPS] [mac=MAC] [username=USER] [--password-stdin]
+                                     a KVM device: registered with kvm-agent (its password, if any,
+                                     is the first line of stdin and goes only to kvm-agent), then
+                                     added as a panel in the "KVM" group -> its display id. CAPS is a
+                                     comma list of atx-short, atx-long, atx-reset, dc, wol (the power
+                                     hardware wired to it); MAC is the computer's, for Wake-on-LAN;
+                                     USER is a NanoKVM's login (its default: admin)
+  ft-layout remote kvm-login ID [username=USER] [--password-stdin]
+                                     a KVM's sign-in, kept by kvm-agent: a NanoKVM's user name (empty:
+                                     admin) and, from stdin's first line, its password. The device
+                                     connects again with it
+  ft-layout remote kvm-set ID quality=0..1|fps=1..60|power=CAPS|mac=MAC|username=USER...
+                                     a KVM display's device options through kvm-agent (an empty
+                                     value removes one); a connected device reconnects to apply them.
+                                     kvm-picture is the same command
+  ft-layout remote kvm-power ID atx-short|atx-long|atx-reset|dc-on|dc-off|wol
+                                     press a KVM's power button (short or held), reset, switch its
+                                     DC power, or send Wake-on-LAN, through kvm-agent
   ft-layout remote set ID size=WxH|fps=F|bitrate=KBPS|label=TEXT|app=APP|metres=M|
                           mode=WxH@MHZ|own|scale=0.5..4|own|direct.size=WxH|direct.fps=F|
                           direct.bitrate=KBPS|network.size=WxH|network.fps=F|network.bitrate=KBPS|
@@ -1178,8 +1193,15 @@ def is_kvm_app(app):
     return isinstance(app, str) and app.startswith("kvm:")
 
 
-def kvm_options(device):
-    """kvm-agent's saved options for DEVICE (~/.config/kvm-agent/devices.toml), or {}."""
+KVM_ADAPTERS = ("jetkvm", "nanokvm")
+KVM_POWER = ("atx-short", "atx-long", "atx-reset", "dc", "wol")
+KVM_POWER_ACTIONS = ("atx-short", "atx-long", "atx-reset", "dc-on", "dc-off", "wol")
+KVM_MAC = re.compile(r"[0-9A-Fa-f]{2}([:-][0-9A-Fa-f]{2}){5}")
+
+
+def kvm_device(device):
+    """kvm-agent's saved record for DEVICE (~/.config/kvm-agent/devices.toml): adapter, address,
+    options. {} when there's none."""
     import tomllib
     path = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"),
                         "kvm-agent", "devices.toml")
@@ -1188,36 +1210,196 @@ def kvm_options(device):
             data = tomllib.load(f)
     except (OSError, ValueError):
         return {}
-    return next((dict(d.get("options", {})) for d in data.get("device", []) if d.get("id") == device), {})
+    return next((dict(d) for d in data.get("device", []) if d.get("id") == device), {})
+
+
+def kvm_options(device):
+    """kvm-agent's saved options for DEVICE, or {}."""
+    return dict(kvm_device(device).get("options", {}))
+
+
+def kvm_power_caps(device):
+    """The power controls DEVICE declares (its "power" option; kvm-agent's default is ["wol"])."""
+    power = kvm_options(device).get("power")
+    if isinstance(power, str):
+        return [c for c in power.split(",") if c]
+    return list(power) if isinstance(power, list) else ["wol"]
+
+
+def kvmctl(*argv, stdin=None, timeout=15):
+    """Runs kvm-agent's kvmctl (next to ft-kvm) on the agent's bus; its stdout. Raises
+    RuntimeError with kvmctl's own words when it fails."""
+    helper = kvm_helper()
+    path = os.path.join(os.path.dirname(helper), "kvmctl") if helper else ""
+    if not os.access(path, os.X_OK):
+        raise RuntimeError("no kvmctl next to ft-kvm: install kvm-agent")
+    # The agent is on the systemd user bus (the desktop's session bus is Frametop's own).
+    bus = ["--bus", f"unix:path=/run/user/{os.getuid()}/bus"]
+    try:
+        r = subprocess.run([path, *bus, *argv], input=stdin, capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        raise RuntimeError(f"kvmctl {argv[0]}: kvm-agent didn't answer") from None
+    if r.returncode:
+        raise RuntimeError(f"kvmctl {argv[0]}: {(r.stderr or r.stdout).strip()}")
+    return r.stdout
+
+
+def kvm_state(device):
+    """The device's state in kvm-agent (connected, disconnected, error, ...), or "" if unknown."""
+    try:
+        listing = kvmctl("list")
+    except RuntimeError:
+        return ""
+    for line in listing.splitlines():
+        cols = line.split("\t")
+        if len(cols) >= 5 and cols[0] == device:
+            return cols[4].split(" ")[0]
+    return ""
+
+
+def kvm_setting(kv, adapter=""):
+    """One kvm-set KEY=VALUE, checked: (key, value), value "" to remove it."""
+    k, _, v = kv.partition("=")
+    v = v.strip()
+    if k == "quality" and v:
+        try:
+            ok = 0.0 <= float(v) <= 1.0
+        except ValueError:
+            ok = False
+    elif k == "fps" and v:
+        ok = v.isdigit() and 1 <= int(v) <= 60
+    elif k == "power":
+        caps = [c for c in v.split(",") if c]
+        ok = all(c in KVM_POWER for c in caps) and not ("dc" in caps and adapter == "nanokvm")
+        v = ",".join(caps)
+    elif k == "mac":
+        ok = not v or bool(KVM_MAC.fullmatch(v))
+        v = v.lower().replace("-", ":")
+    elif k == "username":  # a NanoKVM's login; a JetKVM has none. Empty: the device's default (admin)
+        ok = not v or (adapter != "jetkvm" and len(v) <= 64 and v.isprintable() and not any(c.isspace() for c in v))
+    else:
+        ok = k in ("quality", "fps")  # empty: back to the device's own
+    if not ok:
+        raise RuntimeError(f"remote kvm-set: {kv!r}: quality=0..1 fps=1..60 power=" + ",".join(KVM_POWER)
+                           + " (no dc on a NanoKVM) mac=aa:bb:cc:dd:ee:ff username=USER (a NanoKVM's)")
+    return k, v
+
+
+def kvm_set(d, settings):
+    """Sets (or, empty, removes) a KVM display's device options through kvm-agent; a device that
+    is on reconnects, since options apply as it connects."""
+    device = d["app"][4:]
+    adapter = kvm_device(device).get("adapter", "")
+    pairs = [kvm_setting(kv, adapter) for kv in settings]
+    if not pairs:
+        raise RuntimeError("remote kvm-set: nothing to set")
+    put = [f"{k}={v}" for k, v in pairs if v]
+    drop = [k for k, v in pairs if not v]
+    if put:
+        kvmctl("set-option", device, *put)
+    if drop:
+        kvmctl("unset-option", device, *drop)
+    if kvm_state(device) in ("connected", "connecting", "reconnecting"):
+        kvmctl("disconnect", device)
+        time.sleep(1)
+        kvmctl("connect", device)
+        log(f"{d['id']}: {' '.join(put + [k + '=' for k in drop])}; its device reconnects")
+    else:
+        log(f"{d['id']}: {' '.join(put + [k + '=' for k in drop])}; applies when it connects")
 
 
 def kvm_picture(d, settings):
-    """Sets a KVM display's picture options on its device with kvm-agent's kvmctl (next to
-    ft-kvm), then reconnects the device: the options apply as it connects."""
-    helper = kvm_helper()
-    kvmctl = os.path.join(os.path.dirname(helper), "kvmctl") if helper else ""
-    if not os.access(kvmctl, os.X_OK):
-        raise RuntimeError("no kvmctl next to ft-kvm: install kvm-agent")
+    """kvm-set, by its older name (Frametop Settings' Picture row)."""
+    kvm_set(d, settings)
+
+
+def kvm_power(d, action):
+    """A power action on a KVM display's device through kvm-agent (it must be connected)."""
+    if action not in KVM_POWER_ACTIONS:
+        raise RuntimeError("remote kvm-power: the action is one of " + ", ".join(KVM_POWER_ACTIONS))
+    kvmctl("power", d["app"][4:], action)
+    log(f"{d['id']}: {action} sent")
+
+
+def kvm_add(argv, stdin_text=""):
+    """remote kvm-add: register the device with kvm-agent, store its password there, and add its
+    panel. Anything that fails after the device was registered removes it again."""
+    password_stdin = "--password-stdin" in argv
+    args = [a for a in argv if a != "--password-stdin"]
+    if len(args) < 3:
+        raise RuntimeError("remote kvm-add: ADAPTER NAME ADDRESS [power=CAPS] [mac=MAC] [--password-stdin]")
+    adapter, name, address, *settings = args
+    name = " ".join(name.split())
+    if adapter not in KVM_ADAPTERS:
+        raise RuntimeError("remote kvm-add: the adapter is " + " or ".join(KVM_ADAPTERS))
+    if not name or not re.search(r"[A-Za-z0-9]", name):
+        raise RuntimeError("remote kvm-add: give it a name")
+    if not re.fullmatch(r"(https?://)?[A-Za-z0-9.:\[\]_-]+/?", address):
+        raise RuntimeError("remote kvm-add: the address is a host name, an IP or an http(s):// URL")
     opts = []
     for kv in settings:
-        k, _, v = kv.partition("=")
+        k, v = kvm_setting(kv, adapter)
+        if k not in ("power", "mac", "username"):
+            raise RuntimeError(f"remote kvm-add: {kv!r}: only power=, mac= and username= here (kvm-set the rest)")
+        if v:
+            opts += ["-o", f"{k}={v}"]
+    password = stdin_text.splitlines()[0] if password_stdin and stdin_text else ""
+    device = kvmctl("add", "--adapter", adapter, "--name", name, "--address", address, *opts).strip().splitlines()[-1]
+    try:
+        if password:
+            kvmctl("set-password", device, stdin=password + "\n")
+        remote_add_kvm("KVM", "kvm", f"kvm:{device}", {"--label": name})
+    except BaseException:
         try:
-            ok = (k == "quality" and 0.0 <= float(v) <= 1.0) or (k == "fps" and v.isdigit() and 1 <= int(v) <= 60)
-        except ValueError:
-            ok = False
-        if not ok:
-            raise RuntimeError(f"remote kvm-picture: {kv!r}: quality=0..1 fps=1..60")
-        opts.append(f"{k}={v}")
-    # The agent is on the systemd user bus (the desktop's session bus is Frametop's own).
-    bus = ["--bus", f"unix:path=/run/user/{os.getuid()}/bus"]
+            kvmctl("remove", device)
+        except RuntimeError as e:
+            log(f"kvm-agent still has {device}: {e}")
+        raise
+
+
+def kvm_login(d, argv, stdin_text=""):
+    """remote kvm-login: a KVM's sign-in (a NanoKVM's user name, the password from stdin), then
+    the device connects with it: again if it was on, or at once if its last try failed (a wrong
+    password) and its panel is connected."""
     device = d["app"][4:]
-    for argv in (["set-option", device, *opts], ["disconnect", device], ["connect", device]):
-        r = subprocess.run([kvmctl, *bus, *argv], capture_output=True, text=True, timeout=15)
-        if r.returncode:
-            raise RuntimeError(f"kvmctl {argv[0]}: {(r.stderr or r.stdout).strip()}")
-        if argv[0] == "disconnect":
-            time.sleep(1)
-    log(f"{d['id']}: {' '.join(opts)}; its device reconnects")
+    adapter = kvm_device(device).get("adapter", "")
+    password_stdin = "--password-stdin" in argv
+    pairs = [kvm_setting(kv, adapter) for kv in argv if kv != "--password-stdin"]
+    if any(k != "username" for k, _ in pairs):
+        raise RuntimeError("remote kvm-login: ID [username=USER] [--password-stdin]")
+    password = stdin_text.splitlines()[0] if password_stdin and stdin_text else ""
+    if not pairs and not password:
+        raise RuntimeError("remote kvm-login: nothing to set (a user name, or a password on stdin)")
+    state = kvm_state(device)
+    for k, v in pairs:
+        if v:
+            kvmctl("set-option", device, f"{k}={v}")
+        else:
+            kvmctl("unset-option", device, k)
+    if password:
+        kvmctl("set-password", device, stdin=password + "\n")
+    said = " and ".join(([f"user {pairs[0][1] or 'admin'}"] if pairs else []) + (["password"] if password else []))
+    if state in ("connected", "connecting", "reconnecting"):
+        kvmctl("disconnect", device)
+        time.sleep(1)
+        kvmctl("connect", device)
+        log(f"{d['id']}: {said} saved; its device reconnects")
+    elif state == "error" and not d.get("off"):
+        kvmctl("connect", device)
+        log(f"{d['id']}: {said} saved; its device connects")
+    else:
+        log(f"{d['id']}: {said} saved; used when it connects")
+
+
+def kvm_forget(device, layout):
+    """After its last panel is removed: kvm-agent forgets the device and its stored password."""
+    if any(d.get("app") == f"kvm:{device}" for _, _, d in remote_displays(layout)):
+        return
+    try:
+        kvmctl("remove", device)
+        log(f"kvm-agent forgot {device}")
+    except RuntimeError as e:
+        log(f"kvm-agent still has {device}: {e}")
 
 
 def kvm_helper():
@@ -1903,11 +2085,22 @@ def remote_command(args):
         except RuntimeError as e:
             log(f"saved; not applied now: {e}")
         return
-    if what == "kvm-picture" and len(args) >= 3:
+    if what == "kvm-add":
+        return kvm_add(args[1:], sys.stdin.read() if "--password-stdin" in args else "")
+    if what == "kvm-login" and len(args) >= 2:
         _, _, d = find_display(load_layout(), args[1])
         if not is_kvm_app(d.get("app")):
-            raise RuntimeError(f"remote kvm-picture: {args[1]} isn't a KVM display")
-        return kvm_picture(d, args[2:])
+            raise RuntimeError(f"remote kvm-login: {args[1]} isn't a KVM display")
+        return kvm_login(d, args[2:], sys.stdin.read() if "--password-stdin" in args else "")
+    if what in ("kvm-picture", "kvm-set", "kvm-power") and len(args) >= 3:
+        _, _, d = find_display(load_layout(), args[1])
+        if not is_kvm_app(d.get("app")):
+            raise RuntimeError(f"remote {what}: {args[1]} isn't a KVM display")
+        if what == "kvm-power":
+            if len(args) != 3:
+                raise RuntimeError("remote kvm-power: ID ACTION")
+            return kvm_power(d, args[2])
+        return kvm_set(d, args[2:])
     if what == "remove" and len(args) == 2:
         layout = load_layout()
         n, host, d = find_display(layout, args[1])
@@ -1922,7 +2115,8 @@ def remote_command(args):
         save_layout(layout)
         sync_monitors([host])  # its monitor goes off while the host's other panels stream
         if is_kvm_app(d.get("app")):
-            log(f"removed {d['id']}")  # nothing paired: kvm-agent keeps the device
+            log(f"removed {d['id']}")  # nothing paired; kvm-agent forgets the device with its last panel
+            kvm_forget(d["app"][4:], layout)
             return
         if is_apple_app(d.get("app")):
             # A Mac keeps no pairing; its login stays for its other displays, until Frametop
