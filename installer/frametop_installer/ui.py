@@ -33,7 +33,7 @@ try:
 except (ValueError, ImportError):  # SteamOS's host has GTK 4 but no libadwaita
     Adw = None
 
-from . import host, job, options, quest, releases  # noqa: E402
+from . import framespace, host, job, options, quest, releases  # noqa: E402
 from .debug_page import DebugPage  # noqa: E402
 from .password_pages import PasswordPages  # noqa: E402
 from .progress_page import ProgressPage  # noqa: E402
@@ -170,14 +170,16 @@ class Window(PasswordPages, ProgressPage, QuestPages, UninstallPages, UpdatePage
         build, get, self.get = self.osr.get("BUILD_ID", ""), self.get, releases.memo()
         def work():
             self.has_quest_extract = host.has_quest_extract()
-            return releases.lookup_both(build, get), host.installed(), host.has_camera_module(), host.has_hand_recorder()
+            opted = {key for key, have in (("hand_recorder", host.has_hand_recorder),
+                                           ("framespace_demo", host.has_framespace_demo)) if have()}
+            return releases.lookup_both(build, get), host.installed(), host.has_camera_module(), opted
         in_thread(work, self.versions_found, self.went_wrong)
 
     def versions_found(self, found):
         if len(found) == 4:   # a fresh look
-            self.releases, (inst_version, inst_channel), self.has_camera_module, has_recorder = found
-            if has_recorder:   # an opt-in, but one you have stays ticked, so an update renews it
-                self.picked["hand_recorder"] = True
+            self.releases, (inst_version, inst_channel), self.has_camera_module, opted = found
+            for key in opted:   # opt-ins, but one you have stays ticked, so an update renews it
+                self.picked[key] = True
         elif len(found) == 3:
             self.releases, (inst_version, inst_channel), self.has_camera_module = found
         else:
@@ -223,7 +225,37 @@ class Window(PasswordPages, ProgressPage, QuestPages, UninstallPages, UpdatePage
             buttons = [button("Next", self.version_picked, css=("suggested-action",))]
         buttons.insert(0, button("Uninstall Frametop", self.show_uninstall))
         buttons[1:1] = self.quest_button(inst_channel)
+        widgets.append(button("FrameSpace runtime…", self.show_framespace))
         self.page("version", *widgets, buttons=buttons)
+
+    def show_framespace(self):
+        self.page("space", label("Looking for FrameSpace Installer…"))
+
+        def show(present):
+            def start(download):
+                self.page("space", Gtk.Spinner(spinning=True, height_request=48),
+                          label("Getting FrameSpace Installer…" if download else "Opening FrameSpace Installer…"))
+
+                def result(message):
+                    self.page("space", label("FrameSpace", css=("title-1",)), label(message),
+                              buttons=[button("Back", self.show_versions)])
+
+                in_thread(lambda: framespace.start(download, self.dry_run), result,
+                          lambda error: result(f"Could not open FrameSpace Installer. {error}"))
+
+            actions = [button("Back", self.show_versions)]
+            if present:
+                actions.append(button("Get latest installer", lambda: start(True)))
+            actions.append(button("Open installer" if present else "Get FrameSpace Installer",
+                                  lambda: start(not present), css=("suggested-action",)))
+            self.page("space", label("FrameSpace Runtime", css=("title-1",)),
+                      label("Run apps ported from Apple Vision Pro on Steam Frame. The runtime includes the "
+                            "server and launcher. Apps and the developer SDK are separate."),
+                      label("Get the standalone installer from GitHub for this user, then choose Install runtime "
+                            "in its window. Installing or removing Frametop leaves FrameSpace alone."),
+                      buttons=actions)
+
+        in_thread(framespace.installed, show, lambda error: show(False))
 
     def version_picked(self):
         channel = "experimental" if self.choice["experimental"].get_active() else "stable"

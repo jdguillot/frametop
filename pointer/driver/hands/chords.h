@@ -2,11 +2,12 @@
 // little), or a closed hand, held as one chord until the hand lets go. Plain logic with no OpenVR,
 // so pointer/tests/handchords-test.cpp checks it offline.
 //
-// Contacts: a finger touches when its tip comes within begin_m of the thumb's tip and lets go past
-// end_m (ft-hands' pinch uses 2 and 4.5 cm: hands/track/pinch.h). A fist: every fingertip nearer
-// the wrist than fist_begin times its knuckle is; it opens when their mean passes fist_end (the
-// gestures file's grip, hands/include/fh_gestures.h). A fist takes over from the taps (closing the
-// hand passes the thumb over the fingers).
+// Contacts: a finger touches when its tip comes within its begin_m of the thumb's tip and lets go past
+// its end_m (ft-hands' pinch uses 2 and 4.5 cm: hands/track/pinch.h). Each finger has its own pair,
+// frametop.conf's HANDS_TAP_<FINGER>_PRESS and _RELEASE (conf/fttaps.h), set live with SetTap.
+// A fist: every fingertip nearer the wrist than fist_begin times its knuckle is; it opens when their
+// mean passes fist_end (the gestures file's grip, hands/include/fh_gestures.h). A fist takes over from
+// the taps (closing the hand passes the thumb over the fingers).
 //
 // Chords: fingers that meet the thumb together don't arrive in the same frame. When a contact
 // begins that could still grow into a bigger mapped chord (index, with index+middle mapped), the
@@ -43,7 +44,7 @@ namespace fthand {
 enum : int { kIndex = 1, kMiddle = 2, kRing = 4, kLittle = 8, kFist = 16 };
 
 struct ChordParams {
-    double begin_m = 0.022, end_m = 0.040;
+    double begin_m[4] = {0.022, 0.022, 0.022, 0.022}, end_m[4] = {0.040, 0.040, 0.040, 0.040};   // index..little
     double fist_begin = 1.2, fist_end = 1.45;
     double settle_s = 0.06;
     double loose_m = 0.035, near_m = 0.05, loose_s = 0.11;
@@ -80,6 +81,10 @@ public:
     void SetGunGrip(bool on) { gun_ = on; }
     void SetLoose(int chord) { loose_ = chord; }   // 0 for none
     void SetQuiet(bool on) { quiet_ = on; }
+    // finger's (0 index .. 3 little) press and release distances, m. A contact down carries on and
+    // ends by the new release.
+    void SetTap(int finger, double begin_m, double end_m) { p_.begin_m[finger] = begin_m, p_.end_m[finger] = end_m; }
+    const ChordParams &Params() const { return p_; }
 
     // Feed a frame; returns the chord held now (0 for none).
     int Update(const HandSample &s) {
@@ -95,7 +100,7 @@ public:
         int touching = 0;
         for (int f = 0; f < 4; ++f) {
             const bool was = contacts_ & (1 << f);
-            if (was ? s.tip[f] <= p_.end_m : s.tip[f] < p_.begin_m) touching |= 1 << f;
+            if (was ? s.tip[f] <= p_.end_m[f] : s.tip[f] < p_.begin_m[f]) touching |= 1 << f;
         }
         bool near = false;   // a finger the loose chord still misses is on its way
         if (loose_ && (state_ == kIdle || state_ == kSettling) && (touching & loose_) && !(touching & ~loose_)) {
@@ -218,12 +223,14 @@ private:
 //
 // Outside a VR game it's the three-finger scroll instead (Frametop's own, which hands lost when they
 // took SteamVR's laser, 2026-12-09): the hand's height is the stick's y, SteamVR's laser scrolls with
-// it, and no tap clicks (SteamVR makes the stick's click a right click). Frametop's panels scroll with how
-// far the hand moved instead (DragX, DragY: scrolllink.h, screens/handscroll.h).
+// it, and no tap clicks (SteamVR makes the stick's click a right click), except the right pinch's
+// (buttonmap.h), which is for that: let go within right_s and right_move_m it clicks. Frametop's panels
+// scroll with how far the hand moved instead (DragX, DragY: scrolllink.h, screens/handscroll.h).
 struct StickParams {
     double dead_m = 0.01, range_m = 0.05;
     double scroll_dead_m = 0.005, scroll_range_m = 0.035;
     double tap_s = 0.3, tap_move_m = 0.015;
+    double right_s = 0.6, right_move_m = 0.01;
 };
 
 class StickTracker {
@@ -232,11 +239,12 @@ public:
 
     // held: the stick's chord is held. point: the hand in the room. headForward: where the head
     // faces, in the room (+Y up). t: seconds. A tap's click shows for one update after it ends.
-    // scroll: a chord that begins now scrolls, at this rate (1; -1 inverts), until it lets go.
-    void Update(bool held, Vec3 point, Vec3 headForward, double t, bool scroll = false, double rate = 1) {
+    // scroll: a chord that begins now scrolls, at this rate (1; -1 inverts), until it lets go; right:
+    // and a tap of it clicks.
+    void Update(bool held, Vec3 point, Vec3 headForward, double t, bool scroll = false, double rate = 1, bool right = false) {
         click_ = false;
         if (held && !held_) {
-            begin_ = point, since_ = t, moved_ = false, scroll_ = scroll;
+            begin_ = point, since_ = t, moved_ = false, scroll_ = scroll, rightClick_ = right;
             Vec3 f{headForward.x, 0, headForward.z};
             f = md::Length(f) > 1e-6 ? md::Normalize(f) : Vec3{0, 0, -1};
             ahead_ = f, right_ = md::Cross(f, {0, 1, 0});
@@ -246,7 +254,7 @@ public:
             const double ax = md::Dot(d, right_), ay = scroll_ ? d.y : md::Dot(d, ahead_);
             dragX_ = ax, dragY_ = ay;
             const double len = std::sqrt(ax * ax + ay * ay);
-            if (len > p_.tap_move_m) moved_ = true;
+            if (len > (scroll_ ? p_.right_move_m : p_.tap_move_m)) moved_ = true;
             if (scroll_) {
                 x_ = ScrollAxis(ax, rate), y_ = ScrollAxis(ay, rate);
             } else {
@@ -254,7 +262,7 @@ public:
                 x_ = ax * k, y_ = ay * k;
             }
         } else {
-            if (held_ && !scroll_ && !moved_ && t - since_ <= p_.tap_s) click_ = true;
+            if (held_ && (!scroll_ || rightClick_) && !moved_ && t - since_ <= (scroll_ ? p_.right_s : p_.tap_s)) click_ = true;
             x_ = y_ = dragX_ = dragY_ = 0;
         }
         held_ = held;
@@ -279,7 +287,7 @@ private:
     }
 
     StickParams p_;
-    bool held_ = false, moved_ = false, click_ = false, scroll_ = false;
+    bool held_ = false, moved_ = false, click_ = false, scroll_ = false, rightClick_ = false;
     Vec3 begin_, ahead_{0, 0, -1}, right_{1, 0, 0};
     double since_ = 0, x_ = 0, y_ = 0, dragX_ = 0, dragY_ = 0;
 };

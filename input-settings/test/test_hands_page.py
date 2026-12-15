@@ -63,6 +63,16 @@ class Page(unittest.TestCase):
         self.assertEqual(self.sent[-1][0], "spindistance 3")
         self.assertIn("# mine", Path(fis.CONF_PATH).read_text())
 
+    def test_sweep_head_turn(self):
+        self.assertEqual(self.b.sweepHeadTurn, 40)
+        self.b.setSweepHeadTurn(62.4)
+        self.assertEqual(fis.read_conf()["HANDS_SWEEP_HEAD_TURN"], "62")
+        self.assertEqual(self.sent[-1], ("handsetting HANDS_SWEEP_HEAD_TURN 62", fis.SCREENS))
+        self.b.setSweepHeadTurn(500)
+        self.assertEqual(self.sent[-1][0], "handsetting HANDS_SWEEP_HEAD_TURN 120")
+        fis.write_conf_value("HANDS_SWEEP_HEAD_TURN", "nope")
+        self.assertEqual(self.b.sweepHeadTurn, 40)
+
     def test_pinch_scroll_switch(self):
         self.assertFalse(self.b.pinchScrollInverted)
         self.b.setPinchScrollInverted(True)
@@ -90,6 +100,12 @@ class Page(unittest.TestCase):
         hands.setOn(True)
         self.assertEqual(self.sent[-1], ("model camera", fis.HANDVIEW))
         self.assertEqual(fis.read_conf()["HANDS_VIEW_MODEL"], "camera")
+        hands.setColour(False)
+        self.assertEqual(self.sent[-1], ("camera colour off", fis.HANDVIEW))
+        self.assertEqual(fis.read_conf()["HANDS_VIEW_COLOR"], "0")
+        hands.setColour(True)
+        self.assertEqual(self.sent[-1], ("camera colour on", fis.HANDVIEW))
+        self.assertEqual(fis.read_conf()["HANDS_VIEW_COLOR"], "1")
         hands.setLook("grow", 4)
         self.assertEqual(self.sent[-1], ("camera grow 4", fis.HANDVIEW))
         self.assertIn("# mine", Path(fis.CONF_PATH).read_text())
@@ -237,9 +253,26 @@ class Page(unittest.TestCase):
         # nothing here, so it isn't), and turns off wherever the cameras' mode is on.
 
         window = engine.rootObjects()[0]   # held: PySide drops a found child's wrapper with its parent's
-        for name in ("cameraHandsSwitch", "cameraHandsGrowSlider", "cameraHandsSoftSlider", "cameraHandsBrightSlider",
+        for name in ("cameraHandsSwitch", "cameraHandsFit", "cameraHandsRecord", "cameraHandsArmSwitch", "cameraHandsGuideSwitch",
+                     "cameraHandsTightSwitch", "cameraHandsMarginSlider", "cameraHandsGrowSlider", "cameraHandsSoftSlider", "cameraHandsBrightSlider",
                      "cameraSyncText", "cameraSyncButton", "pinchScrollSpeedSlider"):
             self.assertIsNotNone(window.findChild(QObject, name), name)   # (CameraHands.qml and CameraSync.qml, in their form rows)
+
+        colour = window.findChild(QObject, "cameraHandsColourSwitch")
+        self.assertTrue(colour.property("enabled"))
+        self.b.cameraHands.setColour(False)
+        self.assertFalse(colour.property("checked"))
+        self.assertIn("stay black and white", window.findChild(QObject, "cameraHandsColourNote").property("text"))
+        self.b.cameraHands.setColour(True)
+        self.assertTrue(colour.property("checked"))
+        edge = window.findChild(QObject, "cameraHandsGrowSlider")
+        margin = window.findChild(QObject, "cameraHandsMarginSlider")
+        self.assertTrue(edge.property("visible"))
+        self.assertFalse(margin.property("visible"))
+        self.b.cameraHands.setTight(False)
+        self.assertFalse(edge.property("visible"))
+        self.assertTrue(margin.property("visible"))
+        self.b.cameraHands.setTight(True)
 
         def enabled(installed, mode, cameras):
             self.b._hands_refreshing = True   # the page's timer doesn't ask the host again meanwhile

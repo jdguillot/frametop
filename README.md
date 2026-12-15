@@ -38,6 +38,7 @@ You need a Steam Frame running **SteamOS 0.5** (tested on **0.5.11 Stable**), an
 What the installer does:
 - **Auto-updates itself** on launch whenever a newer `FrametopInstaller.flatpak` is published (verified against `SHA256SUMS`).
 - Lets you choose **Latest stable** or **Latest experimental** (both prebuilt—nothing compiles on the headset) and checks SteamOS compatibility before downloading.
+- Offers **FrameSpace runtime…** for apps ported from Vision Pro. This opens the separate FrameSpace Installer or offers to download it when a stable release is available. Frametop leaves the runtime, apps and developer SDK separate.
 - Lets you toggle optional components:
   - **Voice dictation** (~870 MB of local speech models)
   - **Hand tracking** (`sudo`) and **NPU hand tracking** (`sudo`, recommended)
@@ -59,7 +60,7 @@ See [installer/README.md](installer/README.md) for architecture, sandbox permiss
   ```bash
   curl -fsSL https://frametop.github.io/frametop/get.sh | bash -s -- --release
   ```
-  Add `--experimental` for the latest experimental release, or pass flags such as `--no-npu`, `--no-camera`, `--no-voice`, `--no-hands`, `--hand-recorder`, `--no-gaze`, `--no-keyboard`, `--together`, or `--bluetooth` (`bash -s -- --release ...`).
+  Add `--experimental` for the latest experimental release, or pass flags such as `--no-npu`, `--no-camera`, `--no-voice`, `--no-hands`, `--hand-recorder`, `--no-gaze`, `--no-keyboard`, `--together`, `--bluetooth`, or `--framespace-demo` (`bash -s -- --release ...`).
 - **Build from source via terminal**:
   ```bash
   curl -fsSL https://frametop.github.io/frametop/get.sh | bash
@@ -76,6 +77,14 @@ Restart SteamVR (or reboot the headset). Then open **Launch a program → Deskto
 - SteamOS's stock single-screen desktop stays available as **Native Desktop**.
 - **Pair a Bluetooth mouse or keyboard**: Pair it in Steam (**Settings → Bluetooth**). If you installed the Bluetooth fixes, run **Frametop Settings → Bluetooth → Apply Bluetooth fixes** once so it reconnects after sleep. For non-US layouts, set your language in **Frametop Settings → Keyboard & shortcuts → Desktop layout**.
 
+### Optional FrameSpace runtime
+
+[FrameSpace](https://github.com/Frametop/framespace) runs apps ported from Apple Vision Pro on Steam Frame. It has its own installer and update schedule.
+
+If Frametop Installer shows **FrameSpace runtime…**, choose it, then **Get FrameSpace Installer** or **Open installer**. In the separate window, choose **Install runtime**. If the shortcut is missing, open `FrameSpaceInstaller.flatpak` directly in Discover.
+
+To try it, tick **FrameSpace demo apps** in Frametop Installer, or answer yes when `install.sh` offers them (`--framespace-demo` installs them without asking). That installs the newest FrameSpace release's demo pack: the runtime with Blocks, Dicer and FishSlop AR, which you open from the Frametop menu or FRunner. Install other apps separately. Apps with desktop shortcuts appear in the Frametop menu. FrameSpace works with controllers and can also use Frametop hand tracking. See [FrameSpace setup and updates](installer/README.md#framespace-runtime) for details.
+
 ---
 
 ## Using Frametop
@@ -86,9 +95,10 @@ Restart SteamVR (or reboot the headset). Then open **Launch a program → Deskto
 | --- | --- |
 | Point near a panel's edge or corner | Grab bar and resize corner/edge indicators appear |
 | Drag the grab bar | Move the panel (scroll to push/pull; right-drag with mouse to tilt) |
-| Click or poke the grab bar | Open the panel menu: **Curved** (plus **Curve Radius** slider & **Automatic Radius**), **Rotate**, **Placement** (In the Room, Keep in View, Tiled, Stay Shown, Centre Display), **Lock Size**, **Move All Windows**, **Bar Position**, **Reset Layout…** |
+| Click or poke the grab bar | Open the panel menu: **Curved** (plus **Curve Radius** slider & **Automatic Radius**), **Rotate**, **Placement** (In the Room, Keep in View, Tiled, Stay Shown, Centre Display), **Lock Size**, **Resolution Lock**, **Move All Windows**, **Bar Position**, **Reset Layout…** |
 | Right-click the grab bar | Jump directly to **Bar Position** (bottom, top, left, right; inside or outside) |
-| Drag a corner / desktop edge | Corners scale any panel; dragging a desktop screen's edge changes its pixel resolution. Dragging the gap between two adjacent panels resizes both together |
+| Drag a corner / desktop edge | Drag a corner to resize a panel. Drag a desktop edge to change its resolution, or the gap between two panels to resize both |
+| Turn on **Resolution Lock** in the grab bar menu | Only corner drags resize this display. Text grows and shrinks with it while the app keeps the same resolution and scale |
 | Sweep grab-bar laser across other controller's ring | Pin or unpin the panel to that wrist |
 | `Meta+Shift+R` | 3-second countdown, then recenter all room panels around your current pose |
 | `Meta+Space` | Open **frunner** to search and launch apps, profiles, remote displays, and custom commands ([docs/frunner.md](docs/frunner.md)) |
@@ -213,6 +223,8 @@ If an update is interrupted partway, simply run it again—downloads resume and 
 ---
 
 ## Uninstall
+
+**Uninstall Frametop** leaves FrameSpace installed. To remove that runtime too, follow the [separate FrameSpace steps](installer/README.md#framespace-runtime).
 
 Frametop uninstalls in two safe steps so it never kills the desktop, keyboard, or mouse you're actively using:
 

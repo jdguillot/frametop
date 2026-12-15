@@ -13,6 +13,30 @@ A GTK 4 / libadwaita desktop app for installing, updating, uninstalling, and tro
 4. **Password handling**: If any kept component needs `sudo`, prompts once and verifies with `sudo -v` (or guides the user through setting a SteamOS password via `passwd` on a pty if none is set yet).
 5. **Background systemd job**: Runs `get.sh --release --version V --yes` with the selected flags inside a transient systemd user service (`frametop-installer`) so closing the window never interrupts an install. Progress is parsed from `~/.cache/frametop-installer/install.log`, and `run-install.sh` writes the exit code to `~/.cache/frametop-installer/result` before optionally restarting SteamVR.
 
+## FrameSpace runtime
+
+FrameSpace is optional. Its installer manages the native server and launcher. Apps and the developer SDK ship separately.
+
+**Open the installer.** In builds with the **FrameSpace runtime…** shortcut, look on the version page or the confirmation page after a successful install. Choose **Get FrameSpace Installer** to download it or **Open installer** to use an existing copy offline. If the shortcut is missing, install `FrameSpaceInstaller.flatpak` from a [FrameSpace release](https://github.com/Frametop/framespace/releases) in Discover when available.
+
+| Task | Steps |
+|---|---|
+| Install | Choose **Install runtime** in FrameSpace Installer. Start SteamVR and open a separately installed app. |
+| Update | Close FrameSpace apps and wait ten seconds. Choose **Get latest installer** if offered, or install the new Flatpak in Discover. Then choose **Replace runtime**. |
+| Remove | Close FrameSpace apps and wait ten seconds. Choose **Remove runtime…** → **Remove runtime** in FrameSpace Installer, then remove the installer in Discover. |
+
+**Uninstall Frametop** leaves FrameSpace alone. Removing the runtime keeps independent apps and saved hand permissions. Demo pack users should run the pack's installed `uninstall.sh` instead. See the [FrameSpace removal guide](https://github.com/Frametop/framespace#remove-framespace).
+
+On request, Frametop downloads `FrameSpaceInstaller.flatpak` from the latest public stable release of `Frametop/framespace`. It verifies the SHA-256 against that release's `SHA256SUMS` and installs the Flatpak for the current user. The tag must follow `vMAJOR.MINOR.PATCH` and both assets must be present. Frametop's release channel and automatic updates have no effect on FrameSpace.
+
+**Demo apps.** The **FrameSpace demo apps** box (off unless a FrameSpace pack is installed already), `install.sh`'s question and `--framespace-demo` run `scripts/framespace-demo.py install`. It takes the same kind of release, downloads `FrameSpaceDemo-<tag>.tar.gz`, checks it against the release's `FrameSpaceDemo-<tag>.tar.gz.sha256` and GitHub's digest, and runs the pack's own `install.sh` into `~/.local/share/framespace`, with a menu entry for each app. No password is needed, and the download is deleted afterwards. The same release is left as it is, and so is a FrameSpace installed from a checkout (`--force` replaces either). The pack's `uninstall.sh` removes it; **Uninstall Frametop** does not.
+
+### Verify the shortcut before a release
+
+- Check the latest public stable release in `Frametop/framespace`. The shortcut requires a `vMAJOR.MINOR.PATCH` tag, `FrameSpaceInstaller.flatpak` and `SHA256SUMS`. It skips drafts and prereleases.
+- Test the download from Frametop Installer. Confirm it checks the bundle's SHA-256 against that release, installs it for the current user and lets the user confirm runtime installation separately.
+- Check that FrameSpace removal leaves Frametop working and that Frametop updates or removal leave FrameSpace installed. The Frametop channel selection does not change the FrameSpace version.
+
 ## Auto-updates
 
 Because standalone Flatpak bundles have no remote repository, neither `flatpak update` nor Discover checks for newer builds. **Frametop Installer** handles this automatically in `selfupdate.py` and `update_page.py`:
@@ -55,9 +79,11 @@ The installer app itself stays installed for future reinstalls; remove it with `
 With an experimental Frametop installed whose release has `hands/quest/extract.sh`, the first screen shows **Quest 3 model setup** (`quest_page.py`, `quest.py`): on the version screen, and on the screen after an install that finished or didn't, so taking the model never means installing again. It takes Meta's hand tracking model, for ft-hands' Quest engine, from one of two places:
 
 - **From my Quest 3, over USB**: the user's own Quest 3, plugged into the Frame with Developer mode on.
-- **From a firmware export**: a copy of a Quest 3's hand tracking runtime folder (`/odm/etc/handtracking/runtime`), as a `.zip` or the folder unpacked. The user types its path or picks it with **Choose .zip** or **Choose folder** (the file chooser portal: the path it gives, under `/run/user/UID/doc`, is one the host and the release's container can read too). When the installed release's extract.sh takes `--export` (`host.quest_extract_reads_exports`), that runs it. An older release gets the installer's own copy: the bundle carries `hands/quest/extract.sh`, `extract.py` and `fwexport.py` (`share/frametop-installer/quest`), `host.stage_quest` puts them in `~/.cache/frametop-installer/bin/quest` for that run only, and they run with `FRAMETOP_RELEASE` set to the installed release, whose container, `build.py`, `convert.py`, settings and `npu/install.sh` they use. So the export works with any experimental release that has the Quest page, with no Frametop update.
+- **From a firmware ZIP or runtime export** accepts the original Quest 3 update ZIP or a copy of the hand tracking runtime as a ZIP or folder. Use **Choose .zip** or **Choose folder**, or type the path. See [compatible firmware](../hands/quest/README.md#from-a-firmware-zip-or-runtime-export). The file chooser portal gives a path under `/run/user/UID/doc` that the host and the release container can read.
 
-1. For USB, the page says how to turn on Developer mode. Either way it asks the user to tick that they understand: "This reads Meta's hand tracking files from my own Quest 3 for use on my own Frame. Meta's terms may not allow this." (from an export: "from a Quest 3 firmware export").
+When the release includes `questota.py`, the installer runs the release's own reader. For older releases with USB or runtime export support, `host.stage_quest` stages the bundled `extract.sh`, `extract.py`, `fwexport.py` and `questota.py` in `~/.cache/frametop-installer/bin/quest`. It sets `FRAMETOP_RELEASE` to use the installed release's container, protobuf reader, build and conversion tools, settings and NPU installer.
+
+1. For USB, the page explains how to turn on Developer mode. Both options ask the user to acknowledge that Meta's terms may restrict this use.
 2. It asks for the password, then runs the installed release's `hands/quest/extract.sh` (with `--export PATH` for an export) in `frametop-installer.service`, as an install runs, with `state.json`'s `kind` `quest`. Over USB, a udev rule and ft-npud (if it's installed) need sudo; from an export only ft-npud does, so with no ft-npud installed it starts without asking. A path the host can't see stops on the page, before anything starts.
 3. The progress page reads extract.sh's `quest: {json}` lines: each step, what the user has to do now (plug the Quest in, allow USB debugging on it), and why it stopped (an export that isn't one, or is missing a file or holds other firmware). A run that ended with the window closed is shown once when it opens again.
 
@@ -87,7 +113,7 @@ Flatpak permissions (`installer/flatpak/build.sh`):
 
 ## Files
 
-- `frametop_installer/`: Python/GTK 4 app (`ui.py`, `options.py`, `releases.py`, `selfupdate.py`, `update_page.py`, `host.py`, `job.py`, `askpass.py`, `password_pages.py`, `progress_page.py`, `quest.py`, `quest_page.py`, `uninstall.py`, `uninstall_page.py`, `debug_page.py`, `widgets.py`).
+- `frametop_installer/`: Python/GTK 4 app (`ui.py`, `options.py`, `releases.py`, `selfupdate.py`, `update_page.py`, `host.py`, `job.py`, `askpass.py`, `password_pages.py`, `progress_page.py`, `framespace.py`, `quest.py`, `quest_page.py`, `uninstall.py`, `uninstall_page.py`, `debug_page.py`, `widgets.py`).
 - `host/`: Host-side scripts (`helper.py`, `askpass`, `run-install.sh`, `debug-report.sh`, `debug-features.sh`, `debug-lib.sh`, `debug-mask.py`, `fake-install.sh`, `fake-quest.sh`); `get.sh` and `uninstall.sh` are bundled from the repo root.
 - `flatpak/`: Launcher, desktop file, AppStream metainfo, SVG icon, and `build.sh`.
 - `tests/`: Offline test suite (included in `just test`).

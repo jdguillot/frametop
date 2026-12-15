@@ -32,6 +32,7 @@ rel=${0#"$FAKE_ROOT"/}
 printf 'STEP %s %s\n' "$rel" "$*" | tee -a "$FAKE_LOG"
 case " $FAKE_FAIL " in *" $rel "*) exit 1 ;; esac
 case " ${FAKE_NOT_STARTED:-} " in *" $rel "*) exit 3 ;; esac   # npu/install.sh: in place, not started yet
+[ "$rel $1 ${2:-}" = "npu/install.sh install --quest" ] && [ "${FAKE_NO_QUEST:-0}" = 1 ] && exit 4   # tree.sh refused it
 [ "$rel" = hands/run.sh ] && [ -n "${FAKE_STEP_SLEEP:-}" ] && sleep "$FAKE_STEP_SLEEP"
 # hands/run.sh sets ft-camd's capabilities only when they're missing, and camrec/install.sh ft-camgrab's
 if [ -n "$PRIVILEGED" ] && ! { [ "${FAKE_CAPS:-0}" = 1 ] && [ "${rel#hands/}${rel#camrec/}" != "$rel$rel" ]; }; then
@@ -111,7 +112,10 @@ class InstallOnce(unittest.TestCase):
     def release(self):
         (self.root / ".frametop-release").write_text("VERSION=0.0.0-test\nCOMMIT=0\n")
 
-    def run_install(self, answers="", args=(), tty=True, during=None, **env):
+    def run_install(self, answers="", args=(), tty=True, during=None, offer_fsdemo=False, **env):
+        # FrameSpace's demo apps are the last question; the tests of the others leave it out
+        if not offer_fsdemo and not any("framespace-demo" in a for a in args):
+            args = (*args, "--no-framespace-demo")
         e = {"HOME": str(self.home), "PATH": f"{self.bin}:/usr/bin:/bin", "FRAME_LOCAL": "1",
              "FAKE_ROOT": str(self.root), "FAKE_LOG": str(self.log), "FAKE_STATE": str(self.state),
              "FAKE_FAIL": "", "FRAMETOP_SUDO_REFRESH": "50", "LANG": "C.UTF-8"}
@@ -363,6 +367,43 @@ class InstallOnce(unittest.TestCase):
         self.assertNotIn("together/run.sh", self.steps())
         self.assertIn("skipped (--no-together)", out)
 
+    def test_framespace_demo_is_asked_after_together_and_installed_last(self):
+        # voice, hands, gaze, Together, FrameSpace demo, Bluetooth, restart
+        code, out = self.run_install(["n", "n", "n", "n", "y", "n", "n"], offer_fsdemo=True)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(len(PROMPT.findall(out)), 7, out)
+        self.assertLess(out.index("Install Frametop Together?"), out.index("Install FrameSpace's demo apps?"))
+        self.assertLess(out.index("Install FrameSpace's demo apps?"), out.index("Install the Bluetooth fixes?"))
+        self.assertEqual(self.steps()[-1], "scripts/framespace-demo.py")
+        self.assertIn("== 15/15 FrameSpace demo apps", out)
+        self.assertNotIn("SUDO-ASKED", self.log.read_text())
+
+    def test_framespace_demo_stays_out_unless_picked_and_yes_keeps_one_that_is_there(self):
+        code, out = self.run_install(args=["--yes"], offer_fsdemo=True)
+        self.assertEqual(code, 0, out)
+        self.assertNotIn("scripts/framespace-demo.py", self.steps())
+        entries = self.home / ".local/share/framespace/menu-entries"
+        entries.parent.mkdir(parents=True)
+        entries.write_text("")
+        self.log.write_text("")
+        code, out = self.run_install(args=["--yes"], offer_fsdemo=True)
+        self.assertEqual(code, 0, out)
+        self.assertIn("scripts/framespace-demo.py", self.steps())
+        self.log.write_text("")
+        code, out = self.run_install(args=["--yes", "--no-framespace-demo"])
+        self.assertEqual(code, 0, out)
+        self.assertNotIn("scripts/framespace-demo.py", self.steps())
+        self.assertIn("skipped (--no-framespace-demo)", out)
+        entries.unlink()
+        code, out = self.run_install(args=["--yes", "--framespace-demo"])
+        self.assertEqual(code, 0, out)
+        self.assertIn("scripts/framespace-demo.py", self.steps())
+
+    def test_a_failed_framespace_demo_doesnt_stop_the_install(self):
+        code, out = self.run_install(args=["--yes", "--framespace-demo"], FAKE_FAIL="scripts/framespace-demo.py")
+        self.assertEqual(code, 0, out)
+        self.assertIn("FrameSpace demo apps: not installed (above)", out)
+
     def test_restart_is_asked_first_and_done_last(self):
         code, out = self.run_install(["n", "n", "n", "n", "y", "y"])   # ..., Together, Bluetooth, restart
         self.assertEqual(code, 0, out)
@@ -429,6 +470,17 @@ class InstallOnce(unittest.TestCase):
         self.assertEqual(code, 0, out)
         self.assertIn("NPU hand tracking: installed, but ft-npud hasn't started yet; it keeps trying", out)
         self.assertNotIn("NPU hand tracking: not installed", out)
+
+    def test_a_quest_backbone_the_npu_cannot_serve_gets_frametops_model(self):
+        self.release()
+        self.cached()
+        self.write(self.root / "npu/engine.sh", "#!/bin/bash\nprintf '%s\\n' --quest /q\n")
+        code, out = self.run_install(args=["--yes"], FAKE_CAPS="1", FAKE_NO_QUEST="1")
+        self.assertEqual(code, 0, out)
+        npu = [s for s in self.log.read_text().splitlines() if s.startswith("STEP npu/install.sh")]
+        self.assertEqual(npu, ["STEP npu/install.sh install --quest /q", "STEP npu/install.sh install"])
+        self.assertIn("ft-npud can't take the Quest model's backbone (above): installing it with Frametop's model instead", out)
+        self.assertIn("NPU hand tracking: on (ft-npud;", out)
 
     def test_camera_recording_is_offered_only_with_the_camera_module(self):
         self.release()

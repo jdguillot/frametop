@@ -424,7 +424,13 @@ Mat CarryPose(const Mat &start, const double startHead[3], const double grabLoca
 }
 
 double ResizeFromCorner(double width, double aspect, int sx, int sy, double cu, double cv, double minW, double maxW,
-                        double *u, double *v) {
+                        double *u, double *v, int cropW) {
+    // Clamp before moving the centre, so the opposite corner stays put at either limit.
+    // "float" accepts (0.00001, 0.01) metres per pixel, sent to seven decimal places.
+    if (cropW > 0) {
+        maxW = std::min(maxW, cropW * 0.0099999);
+        minW = std::min(maxW, std::max(minW, cropW * 0.0000101));
+    }
     // the opposite corner, and the wanted corner projected on the diagonal from it
     const double ou = -sx * width / 2, ov = -sy * aspect * width / 2;
     const double w = std::clamp((sx * (cu - ou) + sy * aspect * (cv - ov)) / (1 + aspect * aspect), minW, maxW);
@@ -772,6 +778,7 @@ void HandInput::Update(const Input &in, const std::vector<Panel> &panels) {
         head_.Set({p_.grabHeadMinCutoff, p_.grabHeadBeta, 1.0});
         const double t = in.nowNs / 1e9;
         head_.Sample({in.head.m[0][3], in.head.m[1][3], in.head.m[2][3]}, t, t);
+        TrackHeadTurn(in);
     }
     for (int s = 0; s < 2; ++s) {
         Side &sd = side_[s];
@@ -1862,6 +1869,27 @@ Hit HandInput::FingerHit(int s, const Panel &P, const Hand &h) const {
     return out;
 }
 
+// How fast the head turns and slides sideways (Params::sweepHeadTurn): a stroke is measured in the head's
+// frame, so a head turning past a still hand would read as a stroke.
+void HandInput::TrackHeadTurn(const Input &in) {
+    const Mat &H = in.head;
+    const double rx = H.m[0][0], rz = H.m[2][0];
+    if (std::hypot(rx, rz) < 1e-6) return;
+    const double yaw = std::atan2(rz, rx), x = H.m[0][3], z = H.m[2][3];
+    const double dt = hdHave_ ? (in.nowNs - hdNs_) / 1e9 : 0;
+    if (dt > 1e-3 && dt < 0.2) {
+        const double turn = std::fabs(std::remainder(yaw - hdYaw_, 2 * M_PI)) / dt * 180 / M_PI;
+        const double rl = std::hypot(rx, rz);
+        const double slide = std::fabs(((x - hdX_) * rx + (z - hdZ_) * rz) / rl) / dt;
+        const double a = 1 - std::exp(-dt / 0.04);   // (40 ms: one hands frame's jitter doesn't count)
+        hdTurn_ += a * (turn - hdTurn_), hdSlide_ += a * (slide - hdSlide_);
+        if (p_.sweepHeadTurn > 0 && (hdTurn_ > p_.sweepHeadTurn || hdSlide_ > p_.sweepHeadSlide)) headMovedNs_ = in.nowNs;
+    } else if (dt >= 0.2) {
+        hdTurn_ = hdSlide_ = 0;
+    }
+    if (dt > 1e-3 || !hdHave_) hdYaw_ = yaw, hdX_ = x, hdZ_ = z, hdNs_ = in.nowNs, hdHave_ = true;
+}
+
 // The lazy susan by hand (Params::sweep): one panel per large sideways stroke of an open hand on its edge.
 void HandInput::Sweep(int s, const Input &in, const Hand &h) {
     Side &sd = side_[s];
@@ -1906,11 +1934,12 @@ void HandInput::Sweep(int s, const Input &in, const Hand &h) {
     // (a pinch or grip ft-hands reads on a hand open past sweepBusyOpen is a misread: no hand holds one so)
     const bool held = (in.hands->pinch(s).down || in.hands->grip(s).down) && open < p_.sweepBusyOpen;
     const bool busy = in.typing[s] || in.grabThatArmed[s] || held;
-    const bool place = inFront && free && !busy;
+    const bool still = HeadStill(in.nowNs);   // (the head not turning or sliding: Params::sweepHeadTurn)
+    const bool place = inFront && free && !busy && still;
     const bool shape = open >= needOpen && std::fabs(nUp) <= edge && std::fabs(nSide) >= lead;
     if (p_.sweepTrace && std::fabs(v) >= p_.sweepRest)
         Log("%s sweep: x %+.0f y %+.0f z %.0f cm, %+.2f m/s, open %.2f/%.2f tilt %.2f/%.2f lead %+.2f/%.2f%s%s%s", SideName(s), x * 100,
-            y * 100, z * 100, v, open, needOpen, std::fabs(nUp), edge, nSide, lead, solo ? " solo" : "", place ? "" : !inFront ? " not-placed (out)" : !free ? " not-placed (at a panel)" : held ? " not-placed (pinch or grip)" : " not-placed (busy)",
+            y * 100, z * 100, v, open, needOpen, std::fabs(nUp), edge, nSide, lead, solo ? " solo" : "", place ? "" : !still ? " not-placed (head turning)" : !inFront ? " not-placed (out)" : !free ? " not-placed (at a panel)" : held ? " not-placed (pinch or grip)" : " not-placed (busy)",
             sd.swHave && dir == sd.swDir && !sd.swDone ? " (in a stroke)" : "");
     // which way the palm leads: the right hand's toward the left, the left's toward the right. Not from the
     // palm's normal: on its edge the tracker swaps palm and back from frame to frame (a 180 deg turn in 33 ms:
@@ -1930,7 +1959,8 @@ void HandInput::Sweep(int s, const Input &in, const Hand &h) {
             if (along >= distance / 2) {   // (a stroke well under way that went wrong: counted, logged once)
                 ++stats.sweepsRefused;
                 char why[160];
-                if (!inFront) std::snprintf(why, sizeof why, "out of place: %.0f cm in front (%.0f or more), %+.0f cm from the eyes' height", z * 100, p_.sweepFront * 100, y * 100);
+                if (!still) std::snprintf(why, sizeof why, "the head turning: %.0f deg/s (%.0f at most), sliding %.2f m/s", hdTurn_, p_.sweepHeadTurn, hdSlide_);
+                else if (!inFront) std::snprintf(why, sizeof why, "out of place: %.0f cm in front (%.0f or more), %+.0f cm from the eyes' height", z * 100, p_.sweepFront * 100, y * 100);
                 else if (!free) std::snprintf(why, sizeof why, "at a panel (pressing or holding it)");
                 else if (!place) std::snprintf(why, sizeof why, "busy: %s", in.typing[s] ? "typing" : in.grabThatArmed[s] ? "grab that armed" : in.hands->pinch(s).down ? "a pinch down" : "a grip down");
                 else if (badShape)
@@ -2242,20 +2272,21 @@ void HandInput::Carries(const Input &in, const std::vector<Panel> &panels) {
             }
             Carry c;
             c.panel = sd.panel, c.sides = 3, c.kind = Carry::Stretch;
+            const bool canStretch = !P->fixed && !P->cornersOnly;
             if (p_.fistResizeOnly && (side_[0].byGrip || side_[1].byGrip)) {
                 // a fist among them: scale only, about the panel's centre where it was (Params::fistResizeOnly)
                 StretchPose(stretch_.start, stretch_.width0, stretch_.l0, stretch_.r0, l, r, p_.stretchDead, p_.minWidth,
-                            p_.maxWidth, !P->fixed, &c.width);
+                            p_.maxWidth, canStretch, &c.width);
                 c.pose = stretch_.start;
             } else if (p_.stretchTurn) {
                 const double v[3] = {r[0] - l[0], r[1] - l[1], r[2] - l[2]}, n = std::sqrt(Dot(v, v));
                 const double u[3] = {n > 1e-6 ? v[0] / n : 1, n > 1e-6 ? v[1] / n : 0, n > 1e-6 ? v[2] / n : 0};
                 const double twist = p_.grabRotate ? StretchTwist(in, u) : 0;
                 c.pose = StretchTurn(stretch_.start, stretch_.width0, stretch_.l0, stretch_.r0, l, r, twist, p_.stretchDead,
-                                     p_.minWidth, p_.maxWidth, !P->floating && !P->fixed, p_.grabRotate ? p_.rollSnap : 0, &c.width);
+                                     p_.minWidth, p_.maxWidth, !P->floating && canStretch, p_.grabRotate ? p_.rollSnap : 0, &c.width);
             } else {
                 c.pose = StretchPose(stretch_.start, stretch_.width0, stretch_.l0, stretch_.r0, l, r, p_.stretchDead,
-                                     p_.minWidth, p_.maxWidth, !P->floating && !P->fixed, &c.width);
+                                     p_.minWidth, p_.maxWidth, !P->floating && canStretch, &c.width);
             }
             if (p_.maxTurn > 0 && stretch_.haveLast) {   // (about the hands' midpoint)
                 const double mid[3] = {(l[0] + r[0]) / 2, (l[1] + r[1]) / 2, (l[2] + r[2]) / 2};
@@ -2300,12 +2331,13 @@ void HandInput::Carries(const Input &in, const std::vector<Panel> &panels) {
             c.kind = Carry::Resize;
             const Hit n = Locate(*P, p);
             c.hx = n.u, c.hy = n.v, c.grabX = sd.grabX, c.grabY = sd.grabY, c.sx = sd.sx, c.sy = sd.sy;
-            if (!P->floating) {
+            if (!P->floating || P->cornersOnly) {
                 // the corner follows the pinch along the diagonal, the opposite one staying put (vr.cpp's
                 // laser resize likewise)
                 double u, v;
                 const double a = P->height / std::max(1e-6, P->width);
-                c.width = ResizeFromCorner(P->width, a, sd.sx, sd.sy, n.u - sd.grabX, n.v - sd.grabY, p_.minWidth, p_.maxWidth, &u, &v);
+                c.width = ResizeFromCorner(P->width, a, sd.sx, sd.sy, n.u - sd.grabX, n.v - sd.grabY,
+                                           p_.minWidth, p_.maxWidth, &u, &v, P->floating ? P->cropW : 0);
                 c.pose = SurfacePose(P->pose, P->curve, u, v);
             }
         } else if (sd.zone == Zone::Card) {

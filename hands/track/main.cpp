@@ -62,7 +62,8 @@
 // camera's frame may be and still join a set, track/frameset.h).
 // Research only: HANDS_QUEST (a folder with Meta's Quest hand model, track/questhands.h) sets each hand's points
 // with that model after Frametop's own models find the hand; HANDS_QUEST_INT8 (1, or 0 for the float files),
-// HANDS_QUEST_THREADS (2), HANDS_QUEST_ORT (libonnxruntime.so; the image's own unless set), HANDS_QUEST_FILTER (1:
+// HANDS_QUEST_THREADS (2), HANDS_QUEST_ORT (libonnxruntime.so; unless set, the image's or a source tree's Voice's,
+// QuestHands::source_runtime), HANDS_QUEST_FILTER (1:
 // the hands it leads smoothed in its own terms, track/questfilter.h; 0: as the landmark model's), HANDS_QUEST_ONE_VIEW
 // (0; 1: each hand one view a step, its two best cameras in turn, QuestSettings::one_view). HANDS_ENGINE=quest:
 // that model also leads the hands it's sure of (Tracker::set_quest), its folder ~/.local/share/frametop-research/
@@ -94,6 +95,7 @@
 #include "questhands.h"
 #include "record.h"
 #include "sides.h"
+#include "tapwatch.h"
 
 #include <sched.h>
 #include <sys/prctl.h>
@@ -408,7 +410,11 @@ int main(int argc, char **argv) {
     if (sides_mode != "auto" && sides_mode != "0" && sides_mode != "1")
         return std::fprintf(stderr, "--sides (HANDS_SWAP_SIDES) auto, 0 or 1, not %s\n", sides_mode.c_str()), 1;
     std::setvbuf(stdout, nullptr, _IOLBF, 0);   // whole lines to the journal as they come
-    if (nice(niceness) < 0) std::perror("nice");   // the VR stack wins contested CPUs
+    // The VR stack wins contested CPUs. Set, not added to what it has as nice() would: this starts itself
+    // again after ft-camd restarts (the execv at the end), and each time took 5 more, until anything else
+    // on the headset, the speech model's threads among them, had the CPU first (user report, 2026-12-11:
+    // 19 after three). It can't go back down, so one started lower stays there.
+    if (getpriority(PRIO_PROCESS, 0) < niceness && setpriority(PRIO_PROCESS, 0, niceness) < 0) std::perror("nice");
     std::signal(SIGINT, [](int) { g_stop = 1; });
     std::signal(SIGTERM, [](int) { g_stop = 1; });
     std::signal(SIGUSR1, [](int) { g_record = 1; });
@@ -439,6 +445,17 @@ int main(int argc, char **argv) {
     pinch_params.other_finger = 12;
     Pinch pinch(pinch_params);
     Pinch middle(middle_params);
+    // Each finger's press and release distances from Frametop Settings (HANDS_TAP_*), followed live.
+    TapWatch taps({pinch_params.begin_m, pinch_params.end_m}, {middle_params.begin_m, middle_params.end_m});
+    auto check_taps = [&] {
+        if (!taps.check(mono_ns())) return;
+        pinch.set_distances(taps.index().press, taps.index().release);
+        middle.set_distances(taps.middle().press, taps.middle().release);
+        std::printf("taps: index %.0f/%.0f mm, middle %.0f/%.0f mm (press/release)\n", 1000 * taps.index().press,
+                    1000 * taps.index().release, 1000 * taps.middle().press, 1000 * taps.middle().release);
+        std::fflush(stdout);
+    };
+    check_taps();
     Grip grip(grip_params);
     std::unique_ptr<Recorder> rec;
     uint64_t rec_start = 0, rec_next_ns = 0;   // rec_next_ns: --record-hz's next set, capture clock
@@ -1067,6 +1084,7 @@ int main(int argc, char **argv) {
                 if (std::fclose(f) == 0 && ok) std::rename(tmp.c_str(), npu_status_file.c_str());
             }
         }
+        check_taps();
         if (can_park && mono_ns() - t_park > 250'000'000) {
             t_park = mono_ns();
             struct stat pst;

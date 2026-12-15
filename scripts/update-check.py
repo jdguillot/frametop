@@ -96,7 +96,12 @@ PACKAGES = {
                            "inputFocusStore.ForceActivateLaserMouse, LASER there; screens/padmode.h); "
                            "a Remote Play stream from a PC, and a PC's SteamVR over Steam Link: screens.log says "
                            "\"PC stream: ...\" as each starts and ends, and meanwhile dashboard apps and Steam's "
-                           "windows are gamescope's and Steam's own panels (screens/pcstream.h)",
+                           "windows are gamescope's and Steam's own panels (screens/pcstream.h); "
+                           "your hands show over a shared space app's table, though they reach past the plane of "
+                           "ft-space's overlay (the compositor shows the nearer overlay, pixel by pixel: "
+                           "screens/handfront.h). With colour Room View, move an open hand across a panel at "
+                           "30 and 55 cm. Check size and alignment in both eyes (screens/handroom.h assumes "
+                           "SteamVR projects the colour pair onto a surface about 2 m away)",
     "kwin": "clicks near the far edge of a screen whose scale isn't 1, and that screen still has "
             "its scale a minute after the desktop starts (KWin's support information shows it; "
             "kscreen-doctor shows 1 from 6.6); every screen comes back "
@@ -681,12 +686,48 @@ def file_sha256(path):
         return None
 
 
+# ft-npud's real-time priority (npu/app/npud/realtime.py's RT_PRIORITY), which must stay under SteamVR's own
+# real-time threads (round robin 20 to 30 when it was chosen): an image whose SteamVR runs them lower would have
+# ft-npud outrank its tracking
+NPU_RT_PRIORITY = 10
+
+
+def rt_priorities(pid):
+    """the real-time priorities of PID's threads (SCHED_FIFO or SCHED_RR), from /proc"""
+    out = []
+    for stat in glob.glob(f"/proc/{pid}/task/*/stat"):
+        try:
+            with open(stat) as f:
+                fields = f.read().rsplit(")", 1)[1].split()
+        except (OSError, IndexError):
+            continue
+        prio, policy = int(fields[37]), int(fields[38])    # proc(5): rt_priority (40), policy (41)
+        if policy in (1, 2) and prio:
+            out.append(prio)
+    return out
+
+
+def npu_priority_verdict(steamvr):
+    """(state, detail) for ft-npud's priority against SteamVR's real-time threads' (STEAMVR: their priorities)"""
+    if not steamvr:
+        return ("warn", f"vrserver has no real-time threads now: check ft-npud's FIFO {NPU_RT_PRIORITY} "
+                "(npu/app/npud/realtime.py) still suits it")
+    if min(steamvr) <= NPU_RT_PRIORITY:
+        return ("warn", f"vrserver has real-time threads at {min(steamvr)}, at or under ft-npud's FIFO "
+                f"{NPU_RT_PRIORITY}: set NPUD_RT_PRIORITY under {min(steamvr)} (npu/app/npud/realtime.py)")
+    return ("ok", f"FIFO {NPU_RT_PRIORITY}, under vrserver's real-time threads ({min(steamvr)} to {max(steamvr)})")
+
+
 def check_npu():
     installed = os.path.exists(NPU_UNIT)
     active = run("systemctl", "is-active", "ft-npud.service")[1].strip() if installed else ""
     v = npu_verdict(installed, active, file_sha256(NPU_FIRMWARE) if installed else None)
     if v:
         report(v[0], "NPU hand tracking (ft-npud)", v[1])
+    code, pid = run("pgrep", "-x", "vrserver")
+    if installed and code == 0 and pid.split():
+        state, detail = npu_priority_verdict(rt_priorities(pid.split()[0]))
+        report(state, "ft-npud's real-time priority", detail)
 
 
 def check_root_files():

@@ -116,6 +116,7 @@ import input_commands  # noqa: E402  (the Commands page's logic)
 import travel_mode  # noqa: E402  (SteamVR's travel mode, through vrcmd)
 import remote_keys  # noqa: E402  (the Remote display keys page)
 import hand_buttons  # noqa: E402  (the Hands page's Hand buttons: the hand controllers in games)
+import tap_distances  # noqa: E402  (the Hands page's Finger taps: each finger's press and release distances)
 import game_poses  # noqa: E402  (the Hands page's Hand pose per game and its game keys)
 import pinch_scroll  # noqa: E402  (the Hands page's pinch scroll: its direction and speed)
 import camera_hands  # noqa: E402  (the Hands page's real-hand passthrough: the camera hands)
@@ -233,6 +234,11 @@ HAND_INTERACTIONS = [
 # "Lazy susan brings screens to you", sent live to ft-screens ("spindistance M"). At least 0.9 m,
 # behind frunner's search; a screen pushed or pulled in the slot keeps its own until the reset button.
 SPIN_DISTANCE_DEFAULT, SPIN_DISTANCE_MIN, SPIN_DISTANCE_MAX, SPIN_DISTANCE_STEP = 1.0, 0.9, 3.0, 0.05
+# How still the head must be for a side-sweep to count (HANDS_SWEEP_HEAD_TURN, deg/s; handinput.h
+# Params::sweepHeadTurn): the Hands page's slider under the side-sweep switch, sent live to ft-screens
+# ("handsetting HANDS_SWEEP_HEAD_TURN N"). Lower is stricter: a glance at another screen turns the head
+# 100 deg/s or more.
+SWEEP_HEAD_DEFAULT, SWEEP_HEAD_MIN, SWEEP_HEAD_MAX, SWEEP_HEAD_STEP = 40, 10, 120, 5
 sys.path.insert(0, os.path.join(REPO, "voice"))
 import voice_commands  # noqa: E402  Frametop Voice's commands and settings (standard library)
 import voice_settings  # noqa: E402
@@ -253,9 +259,25 @@ VR_KEYBOARD_MODES = {
     "never": "Never",
 }
 # "combo" splits a device by node (the relay's node_role): a keyboard's touchpad is the pointer, its
-# keys pass through. The Devices page offers it only for devices with a mouse and a keyboard node.
-ROLE_LABELS = {"pointer": "3D pointer", "passthrough": "Pass through", "combo": "Keyboard + 3D pointer",
-               "ignore": "Ignore"}
+# keys a keyboard's. The Devices page offers it only for devices with a mouse and a keyboard node, and
+# 3D pointer only for devices with a mouse node. "passthrough" is the relay's (and the saved file's)
+# name for the Keyboard role: it once was "Pass through" here, which said nothing about shortcuts.
+# "passthrough_swap" is the Settings' alone: Keyboard, with "swap_alt_meta" in the device's rule, so
+# the relay swaps its Alt and Meta keys in the keyboard's keymap (input-relay.py, ALT_META_SWAP).
+ROLE_LABELS = {"pointer": "3D pointer", "passthrough": "Keyboard", "passthrough_swap": "Keyboard alt/meta swap",
+               "combo": "Keyboard + 3D pointer", "ignore": "Ignore"}
+ROLE_HINTS = {
+    "pointer": "A mouse that steers Frametop's VR pointer. Its buttons click, and the Buttons page can map them.",
+    "passthrough": "A keyboard: it types wherever the typing goes (the Frametop desktop, Steam or a game), and "
+                   "Frametop's shortcuts work on it (Meta+Space opens frunner; the Keyboard page lists them).",
+    "passthrough_swap": "Keyboard, with its Alt and Meta keys swapped back. Some Bluetooth keyboards swap them "
+                        "when connected: select this if Super/Meta shortcuts (Meta+Space for frunner) don't work on "
+                        "the Meta key.",
+    "combo": "A keyboard with a built-in touchpad: its keys work as Keyboard does, and the touchpad steers the "
+             "VR pointer.",
+    "ignore": "Frametop leaves it alone: no shortcuts, no VR pointer. Steam and games still read it directly, "
+              "but it doesn't type on the Frametop desktop.",
+}
 # Frame controller buttons the pointer helper can read (pointer/helper/vrbuttons.h). The
 # system button stays SteamVR's.
 CONTROLLER_BUTTONS = {
@@ -611,6 +633,8 @@ class Backend(QObject):
         self._hand_buttons = hand_buttons.HandButtons(
             read_conf=read_conf, write_conf=write_conf_value, reload=self.reload_timer.start,
             say=self.message.emit, parent=self)
+        self._finger_taps = tap_distances.TapDistances(
+            read_conf=read_conf, write_conf=write_conf_value, say=self.message.emit, parent=self)
         self._camera_hands = camera_hands.CameraHands(
             read_conf=read_conf, write_conf=write_conf_value, send_view=lambda text: self._send(text, HANDVIEW),
             send_screens=lambda text: self._send(text, SCREENS), parent=self)
@@ -798,23 +822,36 @@ class Backend(QObject):
         for d in grouped.values():
             d["explicit"] = d["id"] in rules and "role" in rules[d["id"]]
             d["roleLabel"] = ROLE_LABELS.get(d["role"], d["role"])
+            rule = rules.get(d["id"])
+            if d["role"] == "passthrough" and isinstance(rule, dict) and rule.get("swap_alt_meta") is True:
+                d["role"] = "passthrough_swap"
         return sorted(grouped.values(), key=lambda d: (not d["connected"], d["role"] != "pointer", d["name"].lower()))
 
     @Property("QVariantList", constant=True)
     def roles(self):
-        return [{"value": k, "text": v} for k, v in ROLE_LABELS.items()]
+        return [{"value": k, "text": v, "hint": ROLE_HINTS[k]} for k, v in ROLE_LABELS.items()]
 
     @Slot(str, str, str)
     def setRole(self, device_id, role, name):
         def change(rules):
-            rules.setdefault("devices", {})[device_id] = {"role": role, "name": name}
+            rule = rules.setdefault("devices", {}).get(device_id)
+            rule = {**(rule if isinstance(rule, dict) else {}), "role": role, "name": name}
+            rule.pop("swap_alt_meta", None)
+            if role == "passthrough_swap":
+                rule.update(role="passthrough", swap_alt_meta=True)
+            rules["devices"][device_id] = rule
         if self._edit_rules(change) is NOT_SAVED:
             return
         self.message.emit(f"{name}: {ROLE_LABELS.get(role, role)}", False)
 
     @Slot(str)
     def resetRole(self, device_id):
-        self._edit_rules(lambda rules: rules.get("devices", {}).get(device_id, {}).pop("role", None))
+        def change(rules):
+            rule = rules.get("devices", {}).get(device_id, {})
+            if isinstance(rule, dict):
+                rule.pop("role", None)
+                rule.pop("swap_alt_meta", None)  # (Keyboard alt/meta swap is a role here)
+        self._edit_rules(change)
 
     @Slot(str)
     def forgetDevice(self, device_id):
@@ -1675,6 +1712,11 @@ class Backend(QObject):
         return self._hand_buttons
 
     @Property(QObject, constant=True)
+    def fingerTaps(self):
+        """The Hands page's Finger taps (tap_distances.py)."""
+        return self._finger_taps
+
+    @Property(QObject, constant=True)
     def gamePoses(self):
         """The Hands page's Hand pose per game and its game keys (game_poses.py)."""
         return self._game_poses
@@ -2238,6 +2280,27 @@ class Backend(QObject):
         value = format(round(min(max(value, SPIN_DISTANCE_MIN), SPIN_DISTANCE_MAX), 2), "g")
         write_conf_value("SCREEN_SPIN_DISTANCE", value)
         self._send(f"spindistance {value}", SCREENS)
+        self.spinChanged.emit()
+
+    @Property("QVariantMap", constant=True)
+    def sweepHeadRange(self):
+        return {"min": SWEEP_HEAD_MIN, "max": SWEEP_HEAD_MAX, "step": SWEEP_HEAD_STEP, "default": SWEEP_HEAD_DEFAULT}
+
+    @Property(float, notify=spinChanged)
+    def sweepHeadTurn(self):
+        """HANDS_SWEEP_HEAD_TURN, kept within the slider's range."""
+        try:
+            v = float(read_conf().get("HANDS_SWEEP_HEAD_TURN", ""))
+        except ValueError:
+            return SWEEP_HEAD_DEFAULT
+        return min(max(v, SWEEP_HEAD_MIN), SWEEP_HEAD_MAX)
+
+    @Slot(float)
+    def setSweepHeadTurn(self, value):
+        """HANDS_SWEEP_HEAD_TURN, and to ft-screens now: no side-sweep while the head turns faster."""
+        value = format(round(min(max(value, SWEEP_HEAD_MIN), SWEEP_HEAD_MAX)), "g")
+        write_conf_value("HANDS_SWEEP_HEAD_TURN", value)
+        self._send(f"handsetting HANDS_SWEEP_HEAD_TURN {value}", SCREENS)
         self.spinChanged.emit()
 
     # --- Smoother hands mode, 60 fps hand tracking (hands/handsrate.py) ---

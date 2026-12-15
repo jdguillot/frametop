@@ -71,7 +71,7 @@ void HandControllers::RunFrame() {
     tracking_ = tracker_.Running(now);
     if (tracker_.changed())
         VRDriverLog()->Log(tracking_ ? "ft_pointer: hand tracking runs: the hands can be controllers"
-                                     : "ft_pointer: no hand tracking for a minute: the hand controllers go");
+                                     : "ft_pointer: no hand tracking for a minute: the hand controllers stay, out of range");
     for (Side &s : side_) {
         if (now - s.seenAt > kHandStale) {
             // Lost: the pose holds, out of range, and the chord lets go after its own wait.
@@ -115,7 +115,7 @@ void HandControllers::Aim(Side &s, double now) {
 
 // Whether a side's controller is in SteamVR (see the top), changing at most once in kMinFlipS.
 void HandControllers::Connect(Side &s, double now) {
-    const bool want = gate_ && tracking_ && !s.otherHeld;
+    const bool want = Wanted(gate_, tracking_, s.otherHeld, s.state.connected);
     if (want == s.state.connected || now - s.flippedAt < kMinFlipS || frozen_) return;
     const int flips = side_[0].device.Flips() + side_[1].device.Flips() + 1;
     if (flips > kFlipsStop) {
@@ -232,6 +232,7 @@ void HandControllers::CheckConf(double now) {
                                 : "ft_pointer: thumb and finger touches as tracked (HANDS_TOUCH_MEET=0)");
     }
     scrollRate_ = ft_conf::Double(conf, "POINTER_RAY_SCROLL", 1);
+    CheckTaps(conf);
     const PoseTrim t{ft_conf::Double(conf, "HANDS_GAME_TILT", 0),    ft_conf::Double(conf, "HANDS_GAME_TURN", 0),
                      ft_conf::Double(conf, "HANDS_GAME_ROLL", 0),    ft_conf::Double(conf, "HANDS_GAME_FORWARD", 0),
                      ft_conf::Double(conf, "HANDS_GAME_INWARD", 0),  ft_conf::Double(conf, "HANDS_GAME_UP", 0)};
@@ -244,6 +245,21 @@ void HandControllers::CheckConf(double now) {
                   "ft_pointer: held hand pose: tilt %g, turn %g, roll %g degrees; forward %g, inward %g, up %g mm", t.tilt,
                   t.turn, t.roll, t.forward, t.inward, t.up);
     VRDriverLog()->Log(line);
+}
+
+// Each finger's tap press and release distances (conf/fttaps.h) for both hands' chords.
+void HandControllers::CheckTaps(const std::map<std::string, std::string> &conf) {
+    const ChordParams def;
+    for (int f = 0; f < ft_taps::kFingers; ++f) {
+        const ft_taps::Distances d = ft_taps::Read(conf, f, {def.begin_m[f], def.end_m[f]});
+        if (d == taps_[f]) continue;
+        taps_[f] = d;
+        for (Side &s : side_) s.chords.SetTap(f, d.press, d.release);
+        char line[160];
+        std::snprintf(line, sizeof line, "ft_pointer: %s taps press at %.0f mm and let go at %.0f mm", ft_taps::kFingerName[f],
+                      d.press * 1000, d.release * 1000);
+        VRDriverLog()->Log(line);
+    }
 }
 
 // The running game's own trims (gamepose.h), four times a second, so a game key's nudge shows at once.
@@ -358,22 +374,26 @@ void HandControllers::Press(Side &s, int held, bool tapped, const Pose &head, do
     // as long as that chord is held
     if (held != s.lastHeld) s.menuChord = held == kIndex && s.palmUp && inGame_, s.lastHeld = held;
     const Btn b = s.menuChord ? Btn::System : map_.For(right, extra ? kFist : held);
-    const bool stick = b == Btn::Stick;
+    const bool rightPinch = !gameAim_ && RightPinch(held, b);   // (a right click or a scroll: buttonmap.h)
+    const bool stick = b == Btn::Stick || rightPinch;
     if (held != s.logged && gate_) {
         // Each chord as it closes, and what it pressed: what a game was given (pointer/driver/hands/README.md).
         if (held) {
             std::string line = std::string("ft_pointer: ") + (right ? "right" : "left") + " hand: " + ChordName(held) +
-                               (s.menuChord ? " (palm up)" : "") + " -> " + ButtonLabel(b) + (tapped ? " (tap)" : "") + (s.state.connected ? "" : " (not connected)");
+                               (s.menuChord ? " (palm up)" : "") + " -> " + (rightPinch ? "right click, or scroll" : ButtonLabel(b)) + (tapped ? " (tap)" : "") + (s.state.connected ? "" : " (not connected)");
             VRDriverLog()->Log(line.c_str());
         }
         s.logged = held;
     }
-    s.stick.Update(stick && !tapped, s.ctl.aim.p, Rotate(head.q, {0, 0, -1}), t, !gameAim_, -scrollRate_);   // (up: a wheel's down, so the content goes with the hand)
+    // a fist that took the chord over, or a real keyboard's hand: the chord ended, but nobody tapped it
+    if ((held & kFist) || s.typing) s.stick = StickTracker();
+    // (up: a wheel's down, so the content goes with the hand)
+    s.stick.Update(stick && !tapped, s.ctl.aim.p, Rotate(head.q, {0, 0, -1}), t, !gameAim_, -scrollRate_, rightPinch);
     if (s.stick.Scrolling()) {
         if (!s.scrolling) s.scrollId = scrollLink_.Begin();   // (Aim, next, sees it began)
         scrollLink_.Move(s.device.Id(), s.scrollId, s.stick.DragX(), s.stick.DragY(), scrollRate_);
     }
-    if (stick && tapped && gameAim_) s.stick.Tap();
+    if (stick && tapped && (gameAim_ || rightPinch)) s.stick.Tap();
     std::memset(s.state.pressed, 0, sizeof s.state.pressed);
     if (b != Btn::None && !stick) s.state.pressed[int(b)] = true;
     if (const Btn e = extra ? map_.For(right, extra) : Btn::None; e != Btn::None && e != Btn::Stick) s.state.pressed[int(e)] = true;

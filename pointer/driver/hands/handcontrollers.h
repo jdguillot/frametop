@@ -4,8 +4,9 @@
 // A hand controller is in SteamVR while (user, 2026-12-06: "Always on works"):
 //   - hand controllers are on: $XDG_RUNTIME_DIR/frametop-hands/controllers exists (the input
 //     relay writes it while HANDS_CONTROLLERS is on, input/game_pause.py, update_controllers);
-//   - hand tracking runs (tracking.h: parked or stopped, there are no hands to be controllers;
-//     slow to change, since ft-hands' frames come in bursts while it starts);
+//   - hand tracking runs, or ran and stopped (tracking.h: one comes only once tracking runs, slow
+//     to say so since ft-hands' frames come in bursts while it starts; parked or stopped, it
+//     stays, out of range, so a headset taken off and put on moves no hand role);
 //   - no real controller is in that hand (held.h: picked up takes the side, put down gives it
 //     back).
 // A hand on a real keyboard, or one Frametop's pointer quiets (typinggate.h), is out of range too,
@@ -15,6 +16,7 @@
 // After kFlipsStop role changes they stay as they are until SteamVR restarts.
 #pragma once
 
+#include "../../../conf/fttaps.h"
 #include "../../../hands/include/fh_hands.h"
 #include "../../../hands/include/fh_shm.hpp"
 #include "gamepose.h"
@@ -71,6 +73,7 @@ private:
     void Connect(Side &s, double now);
     void CheckMap(double now);
     void CheckConf(double now);
+    void CheckTaps(const std::map<std::string, std::string> &conf);
     void CheckGamePose(double now);
     // The held aim's trim for a hand: the running game's own (gamepose.h), else frametop.conf's.
     const PoseTrim &TrimFor(bool right) const { return games_.pose().found ? games_.pose().hand[right ? 1 : 0] : trim_; }
@@ -96,6 +99,7 @@ private:
     GamePoseWatch games_;    // the running game's own trims, which replace trim_ (gamepose.h)
     TouchSettings touch_;    // frametop.conf's HANDS_TOUCH_MEET (touch.h)
     double scrollRate_ = 1;  // frametop.conf's POINTER_RAY_SCROLL: the three-finger scroll's speed, -1 inverted
+    ft_taps::Distances taps_[ft_taps::kFingers];   // frametop.conf's HANDS_TAP_* (conf/fttaps.h), for the chords
     ScrollLink scrollLink_;
     RayAim aim_;   // the controllers' aim: Frametop's hand ray (rayaim.h)
     bool tracking_ = false, frozen_ = false;

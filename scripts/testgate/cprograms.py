@@ -90,6 +90,10 @@ def items(root, env=os.environ):
         single("screens/tests/handshape-test.cpp", CXX2),
         single("screens/tests/handscroll-test.cpp", CXX2),
         single("screens/tests/handbacking-test.cpp", CXX2),
+        single("screens/tests/handsolids-test.cpp", CXX2),
+        single("screens/tests/handbend-test.cpp", CXX2),
+        single("screens/tests/handlensfit-test.cpp", CXX2),
+        P("handfront-test", "screens/tests/handfront-test.cpp", "screens/handmesh.cpp", "screens/handcut.cpp", flags=CXX2),
         Generate(HANDASSET, ("python3", "-I", "screens/tools/hand-asset.py", "--cpp", "{out}"),
                  watch=("screens/tools/hand-asset.py", "screens/assets/hands")),
         P("handview-test", "screens/tests/handview_test.cpp", "screens/handmesh.cpp", "screens/handskin.cpp",
@@ -274,6 +278,8 @@ def items(root, env=os.environ):
         P("park-test", "hands/tests/park_test.cpp", "hands/track/park.cpp", "hands/track/pidfile.cpp",
           flags=f"{CXX2} -Wno-unused-parameter"),
         P("npuheads-test", "hands/tests/npuheads_test.cpp", "hands/track/npuheads.cpp", flags=f"{CXX2} -Wno-unused-parameter"),
+        P("npuserver-test", "hands/tests/npuserver_test.cpp", "hands/track/npuserver.cpp",
+          flags=f"{CXX2} -Wno-unused-parameter"),
         P("npuclient-test", "hands/tests/npuclient_test.cpp", "hands/track/npuclient.cpp", "hands/track/npuserver.cpp",
           "hands/track/npusession.cpp", "hands/track/npuheads.cpp", flags=f"{CXX2} -Wno-unused-parameter", libs="-lpthread"),
         P("pcvr-test", "hands/pcvr/pcvr-test.cpp", flags=ASAN),
@@ -289,12 +295,25 @@ def items(root, env=os.environ):
                         "(power/build.sh fetches it)"))
     if has("hands/build/ncnn/install/lib/libncnn.a"):
         make = ("make", "-s", "-C", "hands", "build/sides-test", "build/pinch-test", "build/flagbuf-test",
-                "build/questgeom-test", "build/questfilter-test", "build/questhands-test")
+                "build/questgeom-test", "build/questfilter-test", "build/questhands-test", "build/trackerdet-test")
         out += [Check(f"hands/tests/{n}_test.cpp", (f"hands/build/{n}-test",), prep=make, watch=("hands",))
-                for n in ("sides", "pinch", "flagbuf", "questgeom", "questfilter", "questhands")]
+                for n in ("sides", "pinch", "flagbuf", "questgeom", "questfilter", "questhands", "trackerdet")]
     else:
-        out.append(Skip("hands/tests/{sides,pinch,flagbuf,questgeom,questfilter,questhands}_test.cpp: SKIPPED: they link ncnn, which isn't built here "
+        out.append(Skip("hands/tests/{sides,pinch,flagbuf,questgeom,questfilter,questhands,trackerdet}_test.cpp: SKIPPED: they link ncnn, which isn't built here "
                         "(hands/build.sh)"))
+    # Offscreen readback through ft-handview's renderer, with the headers screens/build.sh fetches.
+    if not os.access("/dev/dri/renderD128", os.R_OK | os.W_OK):
+        out.append(Skip("screens/tests/handcamera_gpu.cpp: SKIPPED: no render node"))
+    elif not (has("screens/build/include/openvr.h") and has("screens/build/include/stb_image_write.h")
+              and os.path.exists(f"{openvr}/libopenvr_api.so")):
+        out.append(Skip("screens/tests/handcamera_gpu.cpp: SKIPPED: needs screens/build.sh headers and libopenvr_api.so"))
+    else:
+        out.append(P("handcamera-gpu", "screens/tests/handcamera_gpu.cpp", "screens/label.cpp", "screens/overlaytex.cpp", "screens/handsolidgpu.cpp",
+                     "screens/handbackinggpu.cpp", "screens/vroutput.cpp", "screens/handmesh.cpp", "screens/handskin.cpp",
+                     "screens/handmodels.cpp", "avatar/modelfile.cpp", HANDASSET, "screens/handrobot.cpp", "screens/handcut.cpp",
+                     "screens/handrender.cpp", "screens/rendernode.cpp", "hands/track/calib.cpp",
+                     flags="-std=c++17 -O2 -Wall -Wno-missing-field-initializers", cflags="-Iscreens -Iscreens/build/include",
+                     pkgs="jsoncpp egl glesv2 gbm libdrm", libs=f"-L{shlex.quote(openvr)} -lopenvr_api -Wl,-rpath,{shlex.quote(openvr)}"))
     # ft-gaze's eye-server.mmap layout detection: the pinned OpenVR header gaze/build.sh fetches (no download
     # in a test), and an OpenVR API library to link (OPENVR_LIB in the image)
     if not has("gaze/build/include/openvr.h"):

@@ -90,6 +90,7 @@ struct Panel {
     int cropX = 0, cropY = 0, cropW = 0, cropH = 0, titleH = 0;
     bool glows = false;       // its cutout buffer can show glows (screens, not floating windows)
     bool held = false;        // a laser is carrying it: hands don't grab it
+    bool cornersOnly = false; // Resolution Lock: corners scale the picture, two hands only move and turn it
     bool fixed = false;       // its size is locked (vrsizelock.cpp): no resize tab or corners, two hands don't stretch it
     // One of SteamVR's own panels (vr.cpp's SteamPanels: the dashboard, the Steam menu, Steam's keyboard,
     // other apps' overlays), clicked and carried through the pointer helper's laser: pokes, pinch clicks,
@@ -461,6 +462,14 @@ struct Params {
     // a pinch or grip down keeps a hand from stroking, unless the hand is open sweepBusyOpen or more (ft-hands
     // read a pinch on a fully open hand mid-stroke, open 1.7: a testing session's missed stroke, 2026-10-14)
     double sweepBusyOpen = 1.5;
+    // The head still (user, 2026-12-12: "with large stacked screens and chair mounted split kbd, it's super
+    // easy to trigger a sweep just by looking in another direction, even with hands outside visible display
+    // range"): a stroke is measured in the head's frame, so a head turning past a still hand reads as the hand
+    // sweeping the other way (a 40 deg turn passes a hand 45 cm out by 30 cm). No stroke counts while the head
+    // turns faster than sweepHeadTurn deg/s or slides sideways faster than sweepHeadSlide m/s, nor for
+    // sweepHeadHoldMs after (the hands' frames come later than the head's). HANDS_SWEEP_HEAD_TURN (deg/s,
+    // Frametop Settings' slider under the side-sweep switch; 0: no check).
+    double sweepHeadTurn = 40, sweepHeadSlide = 0.25, sweepHeadHoldMs = 250;
     bool sweepTrace = false;   // a log line per frame of a stroke (handinput_test --take)
     bool flick = true;
     double flickSpeed = 1.2, flickTravel = 0.12, flickMs = 200, flickFitMs = 100, flickNear = 0.12, flickBack = 0.04;
@@ -542,11 +551,11 @@ struct Carry {
     int panel = -1;
     int sides = 0;              // bit 0: the left hand holds it, bit 1: the right
     enum Kind { Move, Resize, Stretch } kind = Move;
-    Mat pose{};                 // Move, Stretch, Resize (not floating): where it goes now
-    double width = -1;          // Stretch, Resize (not floating): its width now (m); -1: as it is
+    Mat pose{};                 // Move, Stretch, Resize (fixed aspect): where it goes now
+    double width = -1;          // Stretch, Resize (fixed aspect): its width now (m); -1: as it is
     // Resize: the pinch point on the panel (x right, y up, m from its centre), the corner held
     // (+1 right or top), and the pinch point's offset from that corner at the start. A screen keeps
-    // its aspect and the opposite corner stays put (ResizeFromCorner); a floating window takes the
+    // its aspect and the opposite corner stays put (ResizeFromCorner); an unlocked floating window takes the
     // pixels (vr.cpp's ResizeFloat, the opposite corner kept likewise).
     double hx = 0, hy = 0, grabX = 0, grabY = 0;
     int sx = 1, sy = -1;
@@ -585,9 +594,10 @@ bool HandAtPanel(const handcut::Hands &hands, int side, const std::vector<Panel>
 // Resizing a panel from one corner, the opposite corner staying put, keeping its aspect (height over
 // width): the corner (sx, sy: +1 right, top) wanted at cu, cv (m from the centre, on the surface),
 // the panel `width` wide now. Its new width (clamped to minW..maxW) and its centre's new place (u, v
-// from the old centre, on the surface).
+// from the old centre, on the surface). For a locked floating window, cropW also bounds the
+// width to a density the "float" command can represent.
 double ResizeFromCorner(double width, double aspect, int sx, int sy, double cu, double cv, double minW, double maxW,
-                        double *u, double *v);
+                        double *u, double *v, int cropW = 0);
 // The pose of the point u, v on the panel's surface (turned with a curved one's surface there).
 Mat SurfacePose(const Mat &pose, double curve, double u, double v);
 
@@ -936,6 +946,9 @@ private:
     // A flick by this hand at a panel (Params::flick), on a hands frame.
     void Flick(int s, const Input &in, const std::vector<Panel> &panels, const handcut::Hand &h);
     void Sweep(int s, const Input &in, const handcut::Hand &h);
+    // The head's turn and sideways slide (smoothed), and when it last moved too fast for a stroke (Params::sweepHeadTurn)
+    void TrackHeadTurn(const Input &in);
+    bool HeadStill(int64_t now) const { return p_.sweepHeadTurn <= 0 || now - headMovedNs_ > int64_t(p_.sweepHeadHoldMs * 1e6); }
     // A push by this hand into a panel (Params::push), on a hands frame.
     void Push(int s, const Input &in, const std::vector<Panel> &panels);
     // A frame's confidence for a held hand (Params::monoWeight): 1, less for one camera or near the
@@ -996,6 +1009,9 @@ private:
     fhsmooth::Point3 head_;   // the head carried panels face, smoothed
     Mat lastHead_{};          // the head as last given (throws aim from the eyes)
     bool haveHead_ = false;
+    double hdYaw_ = 0, hdX_ = 0, hdZ_ = 0, hdTurn_ = 0, hdSlide_ = 0;   // the head's yaw (rad), place, turn (deg/s) and slide (m/s)
+    int64_t hdNs_ = 0, headMovedNs_ = INT64_MIN / 2;
+    bool hdHave_ = false;
     int64_t frameNs_ = 0;
     // two hands on one panel: what it was when the second hand took it
     struct Stretch {

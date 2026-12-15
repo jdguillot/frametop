@@ -290,6 +290,7 @@ struct Rig {
     bool busy = false;
     bool typing[2] = {false, false};
     bool armed[2] = {false, false};   // "grab that" has the hand (Input::grabThatArmed)
+    Mat head = Identity();             // the head (Input::head; the hands stay in the room's frame)
     std::vector<Event> events;
     std::vector<Carry> carries;
     std::vector<std::string> logs;
@@ -302,7 +303,7 @@ struct Rig {
             if (k == 0) hands.Feed(&synth.file, sizeof(fh_hands_t), &synth.g, Identity(), now);
             else hands.Feed(nullptr, 0, nullptr, Identity(), now);
             Input i;
-            i.nowNs = now, i.hands = &hands, i.head = Identity(), i.haveHead = true;
+            i.nowNs = now, i.hands = &hands, i.head = head, i.haveHead = true;
             i.allowed[0] = allowed[0], i.allowed[1] = allowed[1], i.pointerBusy = busy;
             i.typing[0] = typing[0], i.typing[1] = typing[1];
             i.grabThatArmed[0] = armed[0], i.grabThatArmed[1] = armed[1];
@@ -1385,12 +1386,16 @@ void TestGrabTurn() {
 // Each corner, pulled 10 cm out along the diagonal (the panel following what the carries say, as
 // vr.cpp applies them): 1.1 m wide, the opposite corner where it was (2026-10-10: it stayed centred
 // before, and only the bottom right corner worked by laser).
-void TestGrabResizeCorners() {
+void TestGrabResizeCorners(bool lockedWindow = false) {
     for (int sx : {1, -1})
         for (int sy : {-1, 1}) {
             Rig r;
             r.panels[0].controls.clear();
             Panel &P = r.panels[0];
+            if (lockedWindow) {
+                P.floating = P.cornersOnly = true;
+                P.cropW = 1600, P.cropH = 900, P.pxW = 2048, P.pxH = 1536;
+            }
             const double a = P.height / P.width;
             double opp0[3];
             FromSurface(P, -sx * P.width / 2, -sy * P.height / 2, 0, opp0);
@@ -1418,6 +1423,15 @@ void TestGrabResizeCorners() {
             // the handle there shows held
             CHECK(r.in.corners().count(0) && r.in.corners().at(0).held && r.in.corners().at(0).sx == sx && r.in.corners().at(0).sy == sy);
         }
+    if (lockedWindow) {
+        // Pulling a small crop well past its maximum still leaves the far corner in place.
+        double u, v;
+        const double w = ResizeFromCorner(1, 0.75, 1, -1, 14, -10, 0.15, 12, &u, &v, 400);
+        CHECK(w < 4 && w > 3.99);
+        NEAR(u - w / 2, -0.5, 1e-9);
+        NEAR(v + 0.75 * w / 2, 0.375, 1e-9);
+        return;
+    }
     {
         // the same math vr.cpp's laser resize uses, on a curved screen (2 m radius): from the top left
         // corner, the bottom right stays on the cylinder where it was; clamped at the smallest width
@@ -1474,8 +1488,9 @@ void TestGrabResize() {
     if (!r.carries.empty()) NEAR(r.carries[0].width, 1.1, 0.03);
 }
 
-void TestStretchHands() {
+void TestStretchHands(bool cornersOnly = false) {
     Rig r;
+    r.panels[0].cornersOnly = cornersOnly;
     // both hands on the left and right edges, pinch
     for (int k = 0; k < 5; ++k) r.Frame({KnucklesAt(-0.5, 0, 0.01, false, 1), KnucklesAt(0.5, 0, 0.01, true, 2)});
     const double l[3] = {-0.5, 0, -0.49}, rr[3] = {0.5, 0, -0.49};
@@ -1489,6 +1504,10 @@ void TestStretchHands() {
     }
     CHECK(r.carries.size() == 1 && r.carries[0].kind == Carry::Stretch && r.carries[0].sides == 3);
     if (r.carries.size() != 1) return;
+    if (cornersOnly) {
+        CHECK(r.carries[0].width < 0);   // no change of size
+        return;
+    }
     NEAR(r.carries[0].width, 1.19, 0.01);
     r.panels[0].pose = r.carries[0].pose, r.panels[0].width = r.carries[0].width;
     // the left hand lets go: the right one carries on alone, from where the panel is
@@ -4246,6 +4265,37 @@ void TestSweep() {
     auto sixty = run(150, {0.25, -0.15}, 0.4);
     show("tilted 60 deg, one hand", sixty);
     CHECK(sixty.size() == 1);
+    // the head turning past a still hand (user, 2026-12-12: looking from one stacked screen to another swept):
+    // the hand 45 cm out, on its edge, the head turning 50 deg in 0.4 s reads as a 38 cm stroke in its frame
+    auto turn = [](double headTurnLimit, double seconds) {
+        Rig r;
+        r.in.params().sweepHeadTurn = headTurnLimit;
+        SynthHand h;
+        h.palm = true, h.rollDeg = 90, h.tiltDeg = 0, h.right = true;
+        h.palmAt[0] = 0, h.palmAt[1] = -0.2, h.palmAt[2] = -0.45;
+        auto yawed = [](double deg) {
+            const double a = deg * M_PI / 180, c = std::cos(a), sn = std::sin(a);
+            Mat m = Identity();
+            m.m[0][0] = c, m.m[0][2] = sn, m.m[2][0] = -sn, m.m[2][2] = c;
+            return m;
+        };
+        r.head = yawed(25);
+        for (int k = 0; k < 5; ++k) r.Frame({h});
+        const int frames = std::max(2, int(seconds * 30));
+        for (int k = 1; k <= frames; ++k) {
+            const double f = double(k) / frames;
+            r.head = yawed(25 - 50 * (3 * f * f - 2 * f * f * f));
+            r.Frame({h});
+        }
+        for (int k = 0; k < 4; ++k) r.Frame({h});
+        return r.Count(Event::Spin);
+    };
+    const int unchecked = turn(0, 0.4), checked = turn(40, 0.4), slowTurn = turn(40, 3);
+    std::printf("sweep: the head turning 50 deg past a still hand: %d spin(s) unchecked, %d with the head check, %d turning in 3 s\n",
+                unchecked, checked, slowTurn);
+    CHECK(unchecked == 1);   // (what the check is for: without it, a glance spins)
+    CHECK(checked == 0);
+    CHECK(slowTurn == 0);
 }
 
 void TestSusanPick() {
@@ -5763,7 +5813,9 @@ int main(int argc, char **argv) {
     TestGrabTurn();
     TestGrabResize();
     TestGrabResizeCorners();
+    TestGrabResizeCorners(true);
     TestStretchHands();
+    TestStretchHands(true);
     TestLetGoStill();
     TestHoldThroughLoss();
     TestForgivingZones();
