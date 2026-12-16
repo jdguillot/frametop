@@ -693,9 +693,12 @@ Item {
                                     Layout.preferredHeight: Kirigami.Units.iconSizes.medium
                                 }
                                 ColumnLayout {
+                                    Layout.fillWidth: true
                                     spacing: 0
-                                    Kirigami.Heading { level: 3; text: hostCard.modelData.name }
+                                    Kirigami.Heading { Layout.fillWidth: true; level: 3; text: hostCard.modelData.name; elide: Text.ElideRight }
                                     Controls.Label {
+                                        Layout.fillWidth: true
+                                        elide: Text.ElideRight
                                         text: hostCard.modelData.address + "  ·  "
                                               + (hostCard.modelData.online === true ? "online"
                                                  : hostCard.modelData.online === false ? "not answering" : "checking…")
@@ -704,7 +707,6 @@ Item {
                                         opacity: hostCard.modelData.online === false ? 1 : 0.7
                                     }
                                 }
-                                Item { Layout.fillWidth: true }
                                 Controls.Switch {
                                     text: "Connected"
                                     visible: hostCard.modelData.displays.length > 0
@@ -1016,21 +1018,34 @@ Item {
                                             Layout.preferredWidth: Kirigami.Units.iconSizes.smallMedium
                                             Layout.preferredHeight: Kirigami.Units.iconSizes.smallMedium
                                         }
+                                        // Takes the room the switches leave, so a long state (a helper's error)
+                                        // wraps instead of pushing them off the card.
                                         ColumnLayout {
+                                            Layout.fillWidth: true
                                             spacing: 0
-                                            Kirigami.Heading { level: 4; text: disp.modelData.label }
+                                            Kirigami.Heading {
+                                                Layout.fillWidth: true
+                                                level: 4
+                                                text: disp.modelData.label
+                                                elide: Text.ElideRight
+                                            }
                                             Controls.Label {
+                                                Layout.fillWidth: true
                                                 text: (disp.modelData.kwin ? "window" : disp.modelData.virtual ? "virtual display" : "monitor") + ", "
                                                       + disp.modelData.width + " × " + disp.modelData.height + " at " + disp.modelData.fps
                                                       + " fps, screen " + disp.modelData.number
+                                                elide: Text.ElideRight
                                                 opacity: 0.7
                                             }
                                             Controls.Label {
+                                                Layout.fillWidth: true
                                                 text: root.stateText(disp.modelData.state)
                                                 color: root.stateColor(disp.modelData.state)
+                                                wrapMode: Text.Wrap
+                                                maximumLineCount: 3
+                                                elide: Text.ElideRight
                                             }
                                         }
-                                        Item { Layout.fillWidth: true }
                                         Controls.Switch {
                                             text: "Connected"
                                             checked: disp.modelData.connected
