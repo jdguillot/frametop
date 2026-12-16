@@ -4,6 +4,7 @@ state and warning, and the command it runs on the host), and the page loading wi
 temporary directory; nothing goes to the host. Needs PySide6 and Kirigami (the image's python3).
 Run: python3 input-settings/test/test_hands_page.py"""
 import os
+import re
 import sys
 import tempfile
 import threading
@@ -72,6 +73,59 @@ class Page(unittest.TestCase):
         self.assertEqual(self.sent[-1][0], "handsetting HANDS_SWEEP_HEAD_TURN 120")
         fis.write_conf_value("HANDS_SWEEP_HEAD_TURN", "nope")
         self.assertEqual(self.b.sweepHeadTurn, 40)
+
+    def test_palm_menu_angles(self):
+        show, hide = "HANDS_PALM_MENU_SHOW_DEG", "HANDS_PALM_MENU_HIDE_DEG"
+        self.assertEqual(self.b.palmAngles, {"show": 10, "hide": 32})
+        self.b.setPalmAngle("show", 20.4)
+        self.assertEqual(fis.read_conf()[show], "20")
+        self.assertNotIn(hide, fis.read_conf())
+        self.assertEqual(self.sent, [(f"handsetting {show} 20", fis.SCREENS)])
+        # opening wider than it closes takes the closing angle along, and the other way round
+        self.b.setPalmAngle("show", 500)
+        self.assertEqual(self.b.palmAngles, {"show": 60, "hide": 60})
+        self.assertEqual([t for t, _to in self.sent[-2:]], [f"handsetting {show} 60", f"handsetting {hide} 60"])
+        self.b.setPalmAngle("hide", 15)
+        self.assertEqual(self.b.palmAngles, {"show": 15, "hide": 15})
+        self.b.setPalmAngle("hide", 75)
+        self.assertEqual(self.b.palmAngles, {"show": 15, "hide": 75})
+        self.sent.clear()
+        self.b.setPalmAngle("sideways", 30)
+        self.assertEqual(self.sent, [])
+        # edited by hand: kept in range, and never hidden at an angle that shows it
+        fis.write_conf_value(show, "nope")
+        fis.write_conf_value(hide, "2")
+        self.assertEqual(self.b.palmAngles, {"show": 10, "hide": 10})
+
+    def test_grab_that(self):
+        hold, pull, turn = "HANDS_GRAB_THAT_HOLD_MS", "HANDS_GRAB_THAT_PULL_MS", "HANDS_GRAB_THAT_TURN"
+        self.assertEqual(self.b.grabThat, {"hold": 200, "pull": 800, "turn": True})
+        self.b.setGrabTime("hold", 349.6)
+        self.b.setGrabTime("pull", 9000)
+        self.b.setGrabTurn(False)
+        conf = fis.read_conf()
+        self.assertEqual((conf[hold], conf[pull], conf[turn]), ("350", "2000", "0"))
+        self.assertEqual(self.sent, [(f"handsetting {hold} 350", fis.SCREENS), (f"handsetting {pull} 2000", fis.SCREENS),
+                                     (f"handsetting {turn} 0", fis.SCREENS)])
+        self.assertEqual(self.b.grabThat, {"hold": 350, "pull": 2000, "turn": False})
+        self.b.setGrabTime("sideways", 300)
+        self.assertEqual(len(self.sent), 3)
+        # edited by hand, not a number in range: the default, as ft-screens takes it
+        fis.write_conf_value(hold, "nope")
+        fis.write_conf_value(pull, "20")
+        self.assertEqual((self.b.grabThat["hold"], self.b.grabThat["pull"]), (200, 800))
+        fis.write_conf_value(hold, "1_500")
+        self.assertEqual(self.b.grabThat["hold"], 200)
+        fis.write_conf_value(hold, "nan")
+        fis.write_conf_value(pull, "2000")
+        self.assertEqual((self.b.grabThat["hold"], self.b.grabThat["pull"]), (200, 2000))
+        # the defaults and ranges are ft-screens' own (screens/grabthat.h)
+        header = (ROOT / "screens" / "grabthat.h").read_text()
+        for which, field, least, most in (("hold", "armMs", "kArmMsMin", "kArmMsMax"), ("pull", "closeMs", "kCloseMsMin", "kCloseMsMax")):
+            _key, default, low, high = fis.GRAB_TIMES[which]
+            self.assertEqual(float(re.search(rf"double {field} = (\d+)", header)[1]), default)
+            self.assertEqual(low, float(re.search(rf"{least} = (\d+)", header)[1]))
+            self.assertEqual(high, float(re.search(rf"{most} = (\d+)", header)[1]))
 
     def test_pinch_scroll_switch(self):
         self.assertFalse(self.b.pinchScrollInverted)
